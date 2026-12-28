@@ -1,5 +1,5 @@
-// src/models/gemma4/session_decode.cpp - a Gemma 4 session's decode windows (its own and a batch's), the sampling calls
-// on a window's rows, and the assistant drafter's drafts.
+// src/models/gemma4/session_decode.cpp - a Gemma 4 session's decode windows (single-card and split), sampling calls,
+// and the assistant drafter (local on head_device()).
 #include "models/gemma4/session_internal.hpp"
 
 #include "basalt/core/capture_or_direct.hpp"
@@ -17,6 +17,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     cells_valid_ = r.pos;
     stale_ = true;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+    const bool any_off = m_.experts_off();
     for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
         const int n = std::min(kRows, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
@@ -28,10 +29,14 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         win_pos_ = r.pos + t0;
         win_rows_ = n;
         if (!want) {
-            if (TierExperts* ex = m_.experts(); ex && ex->off_card() && !last && core::window_sync::host_sync(stream_) != cudaSuccess)
-                return {model::Status::Error, "gemma4: the window failed"};
+            if (any_off && !last) {
+                const core::OnDevice on(m_.head_device());
+                if (core::window_sync::host_sync(stream_) != cudaSuccess)
+                    return {model::Status::Error, "gemma4: the window failed"};
+            }
             continue;
         }
+        const core::OnDevice on(m_.head_device());
         const int32_t* p = draw(r, t0, head, err, stream_);
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the pick failed"};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
@@ -40,7 +45,10 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "gemma4: copying the logits failed"};
     }
-    if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the window failed"};
+    {
+        const core::OnDevice on(m_.head_device());
+        if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the window failed"};
+    }
     cells_valid_ = r.pos + r.n_tokens;
     stale_ = false;
     return {};
@@ -63,7 +71,9 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
-    if (TierExperts* ex = m_.experts(); ex && !ex->begin_window(v.stream, err)) return false;
+    const int nc = m_.cut().cards();
+    for (int c = 0; c < nc; ++c)
+        if (TierExperts* ex = m_.experts(c); ex && !ex->begin_window(cards_[(size_t) c].stream, err)) return false;
     key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
     batch_cells_.clear();
     for (int i = 0; i < v.n; ++i)
@@ -86,18 +96,46 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
     return ok;
 }
 
-bool Session::batch_forward(const model::BatchView& v, std::string&) {
+bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     view_ = &v;
-    body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, nullptr);
+    const int64_t keys = full_keys_of(v.w.max_pos);
+    float* blog = card_shared(m_.head_card()).blog;
+    if (!m_.cut().split()) {
+        body(v.w.rows, v.w.rows, keys, blog, nullptr);
+        view_ = nullptr;
+        return true;
+    }
+    // Split batch: run cards 0..N-1 chained via hardware events, ending on head_card's stream.
+    const int nc = m_.cut().cards();
+    for (int c = 0; c < nc; ++c) {
+        const core::OnDevice on(cards_[(size_t) c].dev);
+        if (c > 0 && cudaStreamWaitEvent(cards_[(size_t) c].stream, cards_[(size_t) c - 1].done_ev, 0) != cudaSuccess) {
+            err = std::string("split batch wait: ") + cudaGetErrorString(cudaGetLastError());
+            view_ = nullptr;
+            return false;
+        }
+        body_card(c, v.w.rows, v.w.rows, keys, blog, nullptr);
+        if (c + 1 < nc && cudaEventRecord(cards_[(size_t) c].done_ev, cards_[(size_t) c].stream) != cudaSuccess) {
+            err = std::string("split batch record: ") + cudaGetErrorString(cudaGetLastError());
+            view_ = nullptr;
+            return false;
+        }
+    }
     view_ = nullptr;
-    return true;
+    return check(err);
 }
 
 void Session::batch_take(const model::BatchView& v, int i) {
-    if (TierExperts* ex = m_.experts(); ex && i == 0) {   // once a window, after its launch
-        ex->issue_copies();
-        ex->end_window(v.w.rows, v.stream);
+    if (i == 0) {
+        for (int c = 0; c < m_.cut().cards(); ++c) {
+            if (TierExperts* ex = m_.experts(c)) {
+                ex->issue_copies();
+                ex->end_window(v.w.rows, cards_[(size_t) c].stream);
+            }
+        }
     }
+    const core::OnDevice on(m_.head_device());
+    Shared& hsh = card_shared(m_.head_card());
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
     const int h = v.head[i];
@@ -108,20 +146,22 @@ void Session::batch_take(const model::BatchView& v, int i) {
     win_pos_ = r.pos;
     win_rows_ = r.n_tokens;
     if (tap_)
-        cudaMemcpyAsync(tap_, sh_->xn + (size_t) sg.row0 * g_.n_embd, (size_t) sg.rows * g_.n_embd * 4, cudaMemcpyDeviceToDevice,
+        cudaMemcpyAsync(tap_, hsh.xn + (size_t) sg.row0 * g_.n_embd, (size_t) sg.rows * g_.n_embd * 4, cudaMemcpyDeviceToDevice,
                         v.stream);
     if (h == 0) return;
-    cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+    cudaMemcpyAsync(logits_, hsh.blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
 model::Result Session::set_logit_bias(const float* bias) {
+    const core::OnDevice on(m_.head_device());
     std::string e;
     if (!draws_.set_bias(bias, stream_, e)) return {model::Status::Error, "gemma4: " + e};
     return {};
 }
 
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
+    const core::OnDevice on(m_.head_device());
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "gemma4: the row is not in the last window"};
     int32_t t = 0;
@@ -132,6 +172,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 }
 
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
+    const core::OnDevice on(m_.head_device());
     if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "gemma4: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
@@ -139,41 +180,37 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
     return {};
 }
 
-// the KV format and the experts' placement (a community row reads both); a dense model has no expert to spill
 std::string Session::info_words() const {
     const std::string kv = m_.kv_type() == KvType::F4 ? "kv=nvfp4" : m_.kv_type() == KvType::F8 ? "kv=fp8" : "kv=fp16";
     const std::string room = m_.elastic_room_bytes() > 0
         ? " " + core::kv_room_word(core::LoadProgress::cuda(m_.device()), m_.elastic_room_bytes(), m_.elastic_room_tokens()) : std::string();
-    core::ExpertTier* t = m_.tier();
-    return (t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
-                    " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
-              : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes())) +
-                    " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + " " +
-                    program::spill_words({})) +
-           room;   // dense: the weights on the card and the embedding in RAM, as the dense stack reports
+    const auto tiers = m_.all_tiers();
+    if (!tiers.empty()) return core::tier_info_words(tiers, kv) + room;
+    return kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes())) +
+           " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + " " +
+           program::spill_words({}) + room;
 }
 
-// A dense pack's weights as the server's map: each layer's projection bytes, all on the one card (a pack with routed
-// experts has none: its tier is the expert map's business).
 bool Session::weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     const std::vector<uint64_t>& bytes = m_.layer_bytes();
-    if (m_.tier() != nullptr || bytes.empty()) return false;
+    if (!m_.all_tiers().empty() || bytes.empty()) return false;
     total = 0;
     for (const uint64_t b : bytes) total += (int64_t) b;
     core::weight_map_build(bytes, std::vector<uint8_t>(bytes.size(), (uint8_t) core::ExpertHome::Vram), homes, routed);
     return true;
 }
 
-// SLEEP / WAKE: every weight stays on the card, so the session has nothing to lend: ok, no slots, SLEEP goes on to the
-// driver, and the off-card doorbell thread parks while asleep.
 model::Result Session::set_low_memory(bool low, int64_t&) {
-    if (TierExperts* ex = m_.experts(); ex && !low) ex->set_parked(false);
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
-    if (TierExperts* ex = m_.experts(); ex && low) ex->set_parked(true);
+    for (int c = 0; c < m_.cut().cards(); ++c)
+        if (TierExperts* ex = m_.experts(c); ex && !low) ex->set_parked(false);
+    if (!sync_all_cards()) return {model::Status::Error, "gemma4: a card stream failed"};
+    for (int c = 0; c < m_.cut().cards(); ++c)
+        if (TierExperts* ex = m_.experts(c); ex && low) ex->set_parked(true);
     return {};
 }
 
 model::Result Session::copy_logits(int row, float* out) {
+    const core::OnDevice on(m_.head_device());
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "gemma4: no logits for that row"};
     if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "gemma4: copying the logits failed"};
@@ -192,7 +229,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     ds_.pending = 0;
     if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
     n = std::min(n, kRows - 1);
-    if (n < 1 || pos < 1 || pos - 1 < win_pos_ || pos - 1 >= win_pos_ + win_rows_) return {};   // no state for the row before
+    if (n < 1 || pos < 1 || pos - 1 < win_pos_ || pos - 1 >= win_pos_ + win_rows_) return {};
+    const core::OnDevice on(m_.head_device());
     ds_.io_h[0] = (int32_t) pos;
     ds_.io_h[1] = (int32_t) pos - 1;
     ds_.io_h[2] = anchor;
@@ -227,6 +265,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     n = 0;
     if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
     if (ds_.pending == 0) return {};
+    const core::OnDevice on(m_.head_device());
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the drafter failed"};
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
