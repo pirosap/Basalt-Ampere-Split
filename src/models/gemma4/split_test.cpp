@@ -90,10 +90,10 @@ int main() {
 
     // 1. Two 10 GiB CMP 90HX cards at 262,144 ctx, fp8 KV: all 128 experts/layer fit 100% in VRAM.
     {
-        const model::GpuCards cards = make_two_90hx(9950ull << 20);
+        const model::GpuCards cards = make_two_90hx(9700ull << 20);
         bool full_fit = false;
         const model::SplitCut cut =
-            compute_split_cut(pack, 2176, false, 262144, KvType::F8, false, true, 1, cards, 0, 1024ull << 20, full_fit);
+            compute_split_cut(pack, 2176, false, 262144, KvType::F8, false, true, 1, cards, 0, kSplitMargin, full_fit);
         check(cut.error.empty(), "2x 90HX at 262K fp8 should fit cleanly");
         check(full_fit, "2x 90HX at 262K fp8 should fit 100% experts in VRAM");
         check(cut.first.size() == 2, "cut has 2 cards");
@@ -117,11 +117,11 @@ int main() {
 
     // 2. Explicit --diag-gpu-cut=16 honored.
     {
-        model::GpuCards cards = make_two_90hx(9950ull << 20);
+        model::GpuCards cards = make_two_90hx(9700ull << 20);
         cards.diag_cut = 16;
         bool full_fit = false;
         const model::SplitCut cut =
-            compute_split_cut(pack, 2176, false, 262144, KvType::F8, false, true, 1, cards, 0, 1024ull << 20, full_fit);
+            compute_split_cut(pack, 2176, false, 262144, KvType::F8, false, true, 1, cards, 0, kSplitMargin, full_fit);
         check(cut.error.empty() && full_fit && cut.first[1] == 16, "--diag-gpu-cut=16 honored");
     }
 
@@ -130,7 +130,7 @@ int main() {
         const model::GpuCards cards = make_two_90hx(6000ull << 20);
         bool full_fit = true;
         const model::SplitCut cut =
-            compute_split_cut(pack, 2176, false, 65536, KvType::F8, false, true, 1, cards, 0, 1024ull << 20, full_fit);
+            compute_split_cut(pack, 2176, false, 65536, KvType::F8, false, true, 1, cards, 0, kSplitMargin, full_fit);
         check(cut.error.empty(), "2x 6 GiB fallback split succeeds");
         check(!full_fit, "2x 6 GiB sets full_experts_fit=false");
         check(cut.first.size() == 2 && cut.first[1] > 0 && cut.first[1] < 30, "fallback cut valid");

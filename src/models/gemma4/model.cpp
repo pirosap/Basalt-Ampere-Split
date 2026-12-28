@@ -434,7 +434,9 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                           (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
                           (double) region / (double) kGiB, (double) lent / (double) kGiB);
     }
-    card_spare_ = asked > vision_modules ? asked - vision_modules : 0;
+    const bool is_split_req = req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1;
+    const uint64_t base_reserve = (is_split_req && !req.vram_reserve_given) ? kSplitMargin : asked;
+    card_spare_ = base_reserve > vision_modules ? base_reserve - vision_modules : 0;
     vision_room_ = vision_room;
     const uint64_t main_spare = card_spare_ + vision_room;
 

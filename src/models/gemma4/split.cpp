@@ -15,7 +15,7 @@ namespace basalt::models::gemma4 {
 namespace {
 
 constexpr uint64_t kMiB = 1ull << 20;
-constexpr uint64_t kCardOverhead = 64 * kMiB;
+constexpr uint64_t kCardOverhead = 16 * kMiB;
 constexpr uint64_t kSessionOwn = 16 * kMiB;
 
 uint64_t layer_kv_bytes(const Geometry& g, int l, int64_t context, KvType kv) {
@@ -67,7 +67,7 @@ uint64_t split_card_scratch_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_n
     const uint64_t E = (uint64_t) g.n_embd;
     const uint64_t qmax = (uint64_t) g.n_head * std::max(g.hd_swa, g.hd_full);
     const auto rowbuf = [&](uint64_t R) { return R * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad) * 4; };
-    const auto experts = [&](uint64_t R) { return g.moe() ? R * (uint64_t) g.n_used * (E * 4 + (uint64_t) g.n_ff_exp * 16) + (32ull << 20) : 0; };
+    const auto experts = [&](uint64_t R) { return g.moe() ? R * (uint64_t) g.n_used * (E * 4 + (uint64_t) g.n_ff_exp * 16) + (4ull << 20) : 0; };
     const uint64_t attn = attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;
     size_t ws_p = 0, ws_t = 0;
     mlp_workspace(g, n_ff_pad, mlp_nvfp4, ws_p, ws_t);
@@ -140,7 +140,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t n_
     model::GpuCards cards = req.gpus;
     for (size_t i = 0; i < cards.cards.size() && i < ask.cards.size(); ++i) cards.cards[i].free = ask.cards[i].free;
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kGemma4Reserve.mib, 0);
-    const uint64_t main_res = (uint64_t) reserve.mib * kMiB;
+    const uint64_t main_res = req.vram_reserve_given ? (uint64_t) reserve.mib * kMiB : kSplitMargin;
 
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
