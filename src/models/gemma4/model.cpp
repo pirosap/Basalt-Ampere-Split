@@ -1,10 +1,11 @@
-// src/models/gemma4/model.cpp - loads a Gemma 4 pack: the dense weights to the main card, the embedding to mapped host
-// memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
-// many as the rest of it holds and the others in RAM.
+// src/models/gemma4/model.cpp - loads a Gemma 4 pack: onto one card, or split across up to kSplitCards cards
+// (--gpu-mode split) with each card holding its layer slice's projections, KV pool and independent ExpertTier, and the
+// last card holding output_norm, output head and assistant drafter.
 #include "models/gemma4/model.hpp"
 
 #include "models/gemma4/experts.hpp"
 #include "models/gemma4/prompt.hpp"
+#include "models/gemma4/split.hpp"
 
 #include "basalt/models/gemma4/context_refusal.hpp"
 #include "basalt/models/gemma4/vram_room.hpp"
@@ -12,7 +13,9 @@
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/cuda_error.hpp"
+#include "basalt/core/card_link.hpp" 
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -41,11 +44,8 @@ constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4 = 40;
 constexpr int kTypeF8 = 44;
 constexpr int kTypeNvfp4Planes = 45;
-// what each session needs beside its caches (its graphs and staging), and what the card keeps free for the kernels'
-// modules and the driver
 constexpr uint64_t kSessionFixed = 96 * kMiB;
-constexpr uint64_t kCardSpare = (uint64_t) models::kGemma4Reserve.mib * kMiB;   // the default reserve
-// with the KV pool: what a session keeps beside the pool (the drafter's chain buffers, the sampling buffers)
+constexpr uint64_t kCardSpare = (uint64_t) models::kGemma4Reserve.mib * kMiB;
 constexpr uint64_t kSessionOwn = 16 * kMiB;
 
 KvType parse_kv(const std::string& s) {
@@ -76,17 +76,20 @@ bool read_gemma4_room(uint64_t card_spare, uint64_t vision_room, VramRoom& out, 
 
 }  // namespace
 
-uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv) {
+uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv, int l0, int l1, bool is_head) {
+    if (l1 < 0) l1 = g.n_layers;
     uint64_t caches = 0;
-    for (int l = 0; l < g.n_layers; ++l) caches += layer_cache_bytes(g, l, context, kv);
-    return caches + kSessionFixed + (uint64_t) kRows * (uint64_t) g.n_vocab * 4;
+    for (int l = l0; l < l1; ++l) caches += layer_cache_bytes(g, l, context, kv);
+    return caches + kSessionFixed + (is_head ? (uint64_t) kRows * (uint64_t) g.n_vocab * 4 : 0);
 }
 
-bool pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap) {
+bool pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap,
+                int l0, int l1) {
+    if (l1 < 0) l1 = g.n_layers;
     full.clear();
     ring.clear();
     ring_cap = 0;
-    for (int l = 0; l < g.n_layers; ++l) {
+    for (int l = l0; l < l1; ++l) {
         const LayerShape s = g.shape(l);
         const uint64_t cell = (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv);
         std::vector<uint64_t>& to = s.window > 0 ? ring : full;
@@ -104,29 +107,34 @@ uint64_t pool_fixed_bytes(const Geometry& g, bool drafter) {
     return (uint64_t) kRows * g.n_vocab * 4 + (drafter ? (uint64_t) kRows * g.n_embd * 4 : 0) + 1024;
 }
 
-core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, bool drafter, int64_t context, int sessions, uint64_t gran) {
+core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, bool drafter, int64_t context, int sessions, uint64_t gran,
+                                  int l0, int l1, bool is_head) {
     const Geometry& g = pack.geo;
+    if (l1 < 0) l1 = g.n_layers;
     std::vector<uint64_t> full, ring;
     int64_t ring_cap = 0;
-    pool_cells(g, kv, full, ring, ring_cap);
-    const auto stride = [](const std::vector<uint64_t>& v) {   // add_cells: each cache at a 16-byte offset
+    pool_cells(g, kv, full, ring, ring_cap, l0, l1);
+    const auto stride = [](const std::vector<uint64_t>& v) {
         uint64_t n = 0;
         for (const uint64_t c : v) n += (c + 15) & ~(uint64_t) 15;
         return n;
     };
-    const uint64_t fixed = pool_fixed_bytes(g, drafter), full_b = stride(full), ring_b = stride(ring);
+    const uint64_t fixed = is_head ? pool_fixed_bytes(g, drafter) : 0;
+    const uint64_t full_b = stride(full), ring_b = stride(ring);
     core::KvFloorShape s;
     s.plan.slots = std::max(sessions, 1);
     s.plan.context = context;
     s.plan.conv = [=](int64_t p) {
-        return core::kv_pages(fixed, gran) + core::kv_pages((uint64_t) std::min(p, context) * full_b, gran) +
-               core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran);
+        return (fixed ? core::kv_pages(fixed, gran) : 0) +
+               (full_b ? core::kv_pages((uint64_t) std::min(p, context) * full_b, gran) : 0) +
+               (ring_b ? core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran) : 0);
     };
-    if (g.moe()) {   // the tier's least: top-k slots in every layer beside a prompt's staging of every expert (open_tier with no homes)
+    if (g.moe()) {
         core::ExpertTierSpec ls;
         ls.top_k = g.n_used;
         uint64_t slot = 0;
-        for (const ExpertLayer& el : pack.experts) {
+        for (int l = l0; l < l1; ++l) {
+            const ExpertLayer& el = pack.experts[(size_t) l];
             core::ExpertTierSpec::Layer lay;
             lay.blob_bytes = el.blob_bytes;
             ls.layers.push_back(lay);
@@ -143,7 +151,7 @@ void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& 
     namespace wg = basalt::kernels::wgemm;
     partial = tickets = 0;
     if (!mlp_nvfp4) return;
-    wg::Call gu;   // the gate and up products in one call, then the down product
+    wg::Call gu;
     gu.fmt = wg::Format::Nvfp4;
     gu.K = g.n_embd;
     gu.m[0].rows = gu.m[1].rows = n_ff_pad;
@@ -165,11 +173,9 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
     const uint64_t qmax = (uint64_t) g.n_head * std::max(g.hd_swa, g.hd_full);
     const auto rowbuf = [&](uint64_t R) { return R * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad) * 4; };
     const auto experts = [&](uint64_t R) { return g.moe() ? R * (uint64_t) g.n_used * (E * 4 + (uint64_t) g.n_ff_exp * 16) + (64ull << 20) : 0; };
-    const uint64_t attn = attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;   // (in groups of kRows rows)
+    const uint64_t attn = attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;
     size_t ws_p = 0, ws_t = 0;
     mlp_workspace(g, n_ff_pad, mlp_nvfp4, ws_p, ws_t);
-    // batch windows of the sessions' rows (window_rows: up to kBatchRows) and a decode window's rows for a short prompt
-    // piece read beside them (no head); one session runs no batch window: neither their logits nor the scratch beside them
     const uint64_t R = (uint64_t) window_rows(sessions, true);
     const bool windows = sessions > 1;
     const uint64_t side = windows ? rowbuf(kRows) + experts(kRows) + attn + (ws_p + ws_t) * 4 : 0;
@@ -179,39 +185,47 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
 
 Gemma4Model::Gemma4Model() = default;
 
-ExpertRoom Gemma4Model::expert_room() const {
+ExpertRoom Gemma4Model::expert_room(int l0, int l1) const {
     ExpertRoom r;
-    for (const ExpertLayer& el : pack_.experts) {
-        const uint64_t slot = (el.blob_bytes + 255) / 256 * 256;   // the tier's slots are 256-byte aligned
+    for (int l = l0; l < l1; ++l) {
+        const uint64_t slot = (pack_.experts[(size_t) l].blob_bytes + 255) / 256 * 256;
         r.one_each += slot;
         r.slot = std::max(r.slot, slot);
     }
     return r;
 }
 
-// The homes a layer, h, leave the room of a prompt's staging of the other n_expert - h experts in two layers' buffers:
-// h one_each + 2 (n_expert - h) slot <= what the context leaves. The tier solves the same sum from its own reading of the
-// free memory (Reserve::per_off), which can come out lower than the plan's (#2120), so the staging holds what its homes
-// leave off the card; it fits once the copies beside the homes give way (shrink).
-bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err) {
+bool Gemma4Model::open_tier_card(int card, const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err) {
+    const core::OnDevice on(device_of(card));
     const Geometry& g = pack_.geo;
-    const ExpertRoom room = expert_room();
-    const uint64_t left = free_b > need ? free_b - need : 0, all = 2 * (uint64_t) g.n_expert * room.slot;
-    int64_t h = left > all && room.one_each > 2 * room.slot ? (int64_t) ((left - all) / (room.one_each - 2 * room.slot)) : 0;
-    h = std::min<int64_t>(h, g.n_expert);
-    // an exact --expert-cache or the diagnostic's homes cap them as the tier does
-    if (req.expert_cache > 0) h = std::min<int64_t>(h, req.expert_cache / g.n_layers);
+    const int l0 = cut_.begin(card), l1 = cut_.end(card), nl = l1 - l0;
+    const ExpertRoom room = expert_room(l0, l1);
+    const uint64_t left = free_b > need ? free_b - need : 0;
+    int64_t h = 0;
+    const uint64_t all_vram = (uint64_t) g.n_expert * room.one_each;
+    if (left >= all_vram) {
+        h = g.n_expert;
+    } else {
+        const uint64_t all_stage = 2 * (uint64_t) g.n_expert * room.slot;
+        h = left > all_stage && room.one_each > 2 * room.slot
+                ? (int64_t) ((left - all_stage) / (room.one_each - 2 * room.slot))
+                : 0;
+        h = std::min<int64_t>(h, g.n_expert);
+    }
+    if (req.expert_cache > 0) h = std::min<int64_t>(h, req.expert_cache / std::max(nl, 1));
     if (req.diag_tier_vram >= 0) h = std::min<int64_t>(h, req.diag_tier_vram);
-    stage_slot_ = room.slot;
+
+    stage_slots_[(size_t) card] = room.slot;
     core::ExpertTierSpec s;
     s.area = "basalt gemma4";
-    s.name = "gemma4";
-    s.n_layers = g.n_layers;
+    s.name = cut_.split() ? ("gemma4-c" + std::to_string(card)) : "gemma4";
+    s.n_layers = nl;
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
     s.n_embd = g.n_embd;
     s.n_ff = g.n_ff_exp;
-    for (const ExpertLayer& el : pack_.experts) {
+    for (int l = l0; l < l1; ++l) {
+        const ExpertLayer& el = pack_.experts[(size_t) l];
         core::ExpertTierSpec::Layer lay;
         lay.gu_type = el.gu_type;
         lay.d_type = el.d_type;
@@ -223,65 +237,79 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     s.path = req.paths.front();
     s.fd = fd_;
     s.range = pack_.experts_range;
-    s.gpus = req.gpus;
+    model::GpuCards card_gpus;
+    card_gpus.mode = program::GpuMode::One;
+    if ((size_t) card < req.gpus.cards.size()) {
+        auto cd = req.gpus.cards[(size_t) card];
+        cd.device = device_of(card);
+        card_gpus.cards.push_back(std::move(cd));
+    } else if (!req.gpus.cards.empty()) {
+        auto cd = req.gpus.cards[0];
+        cd.device = device_of(card);
+        card_gpus.cards.push_back(std::move(cd));
+    }
+    s.gpus = std::move(card_gpus);
+    if (cut_.split()) {
+        s.profile_layers = g.n_layers;
+        s.profile_layer_lo = l0;
+    }
     s.diag_tier_ram = req.diag_tier_ram;
     s.diag_tier_vram = req.diag_tier_vram;
     s.diag_tier_frozen = req.diag_tier_frozen;
-    s.vram_reserve_mib = req.diag_tier_frozen ? 0 : (int) ((pool_spare_ + kMiB - 1) / kMiB);
+    s.vram_reserve_mib = 0;
     s.expert_cache = req.expert_cache;
     s.resident_budget = req.resident_budget;
     s.pool_workers = req.pool_workers;
     s.pool_affinity = req.pool_affinity;
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
-    const bool keep_homes = req.diag_tier_frozen;
-    s.keep_homes = keep_homes;
-    s.lend_segment = keep_homes ? 0 : (128ull << 20);
+    s.keep_homes = true;
     tier_max_rows_ = gemma4::window_rows(std::max(req.sessions, 1), true);
     const size_t tier_pairs = (size_t) tier_max_rows_ * (size_t) g.n_used;
-    if (cudaHostAlloc((void**) &tier_rows_, tier_pairs * g.n_embd * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
+    float* rows = nullptr;
+    if (cudaHostAlloc((void**) &rows, tier_pairs * g.n_embd * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) != 
         cudaSuccess) {
         cudaGetLastError();
-        tier_rows_ = nullptr;
         err = "cannot pin the experts' host rows";
         return false;
     }
-    tier_ = std::make_unique<core::ExpertTier>(std::move(s));
+    tier_rows_[(size_t) card] = rows;
+    auto tier = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
-    if (keep_homes) {
-        res.copies = need + 2 * (uint64_t) (g.n_expert - h) * room.slot;
-        res.homes = res.beside_homes = need;
-    } else {
-        const uint64_t attach_b = attach_bytes(pack_, n_ff_pad_, mlp_nvfp4_, ctx_, kv_, mxfp8_experts_, drafter_ != nullptr,
-                                               std::max(req.sessions, 1));
-        res.copies = attach_b + floor_bytes_ + kSessionOwn + kSessionGraphs;
-        res.homes = need > pool_spare_ ? need - pool_spare_ : 0;
-        res.modules = 128ull << 20;
-        // When ExpertTier keeps card homes (not all experts fit in RAM), gemma4 does not lend or shrink ext slots
-        // beside homes, so plan_ext() must leave res.homes intact for attach() and the KV pool. In copies-only mode
-        // (main_card_homes == 0), reclaim() clamps to std::min(beside_homes, modules) = 128 MiB.
-        res.beside_homes = res.homes > res.modules ? res.homes - res.modules : 0;
-    }
+    res.copies = need + (h < g.n_expert ? 2 * (uint64_t) (g.n_expert - h) * room.slot : 0);
+    res.homes = res.beside_homes = need;
     res.per_off = 2 * (uint64_t) room.slot;
-    if (!tier_->open(res, tier_rows_, reads, err)) return false;
-    stage_experts_ = (int) (g.n_expert - tier_->main_card_homes());
+    if (!tier->open(res, rows, reads, err)) return false;
+    stage_experts_[(size_t) card] = (int) (g.n_expert - tier->main_card_homes());
+    tiers_[(size_t) card] = std::move(tier);
     return true;
 }
 
 Gemma4Model::~Gemma4Model() {
-    experts_.reset();   // its thread first, then the tier it reads
-    tier_.reset();
-    if (clear_stream_) cudaStreamDestroy(clear_stream_);
-    if (tier_rows_) cudaFreeHost(tier_rows_);
-    for (void* p : dev_) cudaFree(p);
+    experts_.clear();
+    tiers_.clear();
+    for (size_t c = 0; c < clear_streams_.size(); ++c) {
+        if (clear_streams_[c]) {
+            const core::OnDevice on(device_of((int) c));
+            cudaStreamDestroy(clear_streams_[c]);
+        }
+    }
+    kv_pools_.clear();
+    for (float* r : tier_rows_)
+        if (r) cudaFreeHost(r);
+    for (auto [d, p] : dev_) {
+        const core::OnDevice on(d);
+        cudaFree(p);
+    }
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
 void* Gemma4Model::device_buf(uint64_t bytes) {
+    const core::OnDevice on(load_dev_);
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
-    dev_.push_back(p);
+    dev_.push_back({load_dev_, p});
     return p;
 }
 
@@ -301,7 +329,7 @@ float* Gemma4Model::small(const std::string& name, uint64_t floats, core::LoadPl
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
-    it.device = device_;
+    it.device = load_dev_;
     reads.add(it);
     return static_cast<float*>(p);
 }
@@ -329,7 +357,7 @@ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::Lo
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
-    it.device = device_;
+    it.device = load_dev_;
     reads.add(it);
     m.w = static_cast<uint8_t*>(p);
     m.rows = rows;
@@ -348,6 +376,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "gemma4: " + err};
     flags_ = req;
     cudaGetDevice(&device_);
+    load_dev_ = device_;
     kv_ = parse_kv(req.kv);
     const Geometry& g = pack_.geo;
     desc_.arch = "gemma4";
@@ -367,10 +396,105 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     const int file = reads.file_fd(fd_);
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "gemma4: " + e}; };
     const int64_t E = g.n_embd, V = g.n_vocab;
+    const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
+    if (want < 1024 || (g.context_length > 0 && want > g.context_length))
+        return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails,
-    // e.g. under WSL2's ~1 GiB pinned budget)
     {
+        const TensorRef* t = pack_.find("blk.0.ffn_down.weight");
+        if (!t || t->shape.size() != 2) return fail("blk.0.ffn_down.weight is missing");
+        mlp_nvfp4_ = t->type == kTypeNvfp4Planes;
+        n_ff_pad_ = (int64_t) t->shape[0];
+        if (n_ff_pad_ < g.n_ff || n_ff_pad_ % 128) return fail("the MLP's padded width is not a multiple of 128 at least its width");
+        if (mlp_nvfp4_ && (n_ff_pad_ % 256 || E % 256))
+            return fail("an NVFP4 MLP whose widths are not multiples of 256");
+    }
+    mxfp8_experts_ = false;
+    for (const ExpertLayer& el : pack_.experts) mxfp8_experts_ = mxfp8_experts_ || el.gu_type == kTypeMxfp8;
+
+    const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kGemma4Reserve.mib, 0);
+    program::log_vram_reserve("basalt gemma4", reserve);
+    const uint64_t asked = (uint64_t) reserve.mib * kMiB;
+    const int n_sess = std::max(req.sessions, 1);
+
+    uint64_t vision_room = 0, vision_modules = 0;
+    if (req.vision) {
+        const core::OnDevice on(device_);
+        size_t before = 0, after = 0, total = 0;
+        basalt::core::gpu_mem_info(&before, &total);
+        if (!vis_.stage(pack_.vision, g.n_embd, g.image_cells, err)) return fail("vision: " + err);
+        basalt::core::gpu_mem_info(&after, &total);
+        vision_modules = std::min<uint64_t>(before > after ? before - after : 0, kCardSpare / 4);
+        const uint64_t region = vis_.region_bytes(), lent = PromptPath::bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_);
+        vision_room = region > lent ? region - lent : 0;
+        vis_.set_lender({[this](uint64_t bytes, std::string& e) { return lend_room(bytes, e); }, [this] { refill(); }});
+        basalt::log::info("basalt gemma4", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
+                          "card's spare), a request's pictures take %.2f GiB of the card while they are read, lent by the prompt "
+                          "path's buffers (%.2f GiB)",
+                          (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
+                          (double) region / (double) kGiB, (double) lent / (double) kGiB);
+    }
+    card_spare_ = asked > vision_modules ? asked - vision_modules : 0;
+    vision_room_ = vision_room;
+    const uint64_t main_spare = card_spare_ + vision_room;
+
+    cut_ = CardCut{};
+    cut_.n_layers = g.n_layers;
+    cut_.devices = {device_};
+    cut_.first = {0};
+    peer_ok_.assign(1, 0);
+    bool full_experts_fit = false;
+    if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
+        model::GpuCards gcards = req.gpus;
+        const int nc = (int) gcards.cards.size();
+        if (gcards.diag_same) {
+            const uint64_t f0 = core::card_free_bytes(device_);
+            for (int c = 0; c < nc; ++c) {
+                gcards.cards[(size_t) c].device = device_;
+                gcards.cards[(size_t) c].free = f0 / (uint64_t) nc;
+            }
+        } else {
+            for (int c = 0; c < nc; ++c) gcards.cards[(size_t) c].free = core::card_free_bytes(gcards.cards[(size_t) c].device);
+        }
+        const bool want_drafter = req.spec >= 2 && g.drafter.present;
+        const model::SplitCut sc =
+            compute_split_cut(pack_, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, want_drafter, n_sess, gcards,
+                              vision_room, main_spare, full_experts_fit);
+        if (!sc.error.empty()) return {model::Status::Error, sc.error};
+        cut_.first = sc.first;
+        cut_.devices.clear();
+        for (int c = 0; c < nc; ++c) cut_.devices.push_back(gcards.cards[(size_t) c].device);
+        peer_ok_.assign((size_t) nc, 0);
+        if (!gcards.diag_same) {
+            int tried = 0;
+            core::enable_peer_access(nc, tried);
+            for (int c = 1; c < nc; ++c)
+                peer_ok_[(size_t) c] = core::can_access_peer(cut_.devices[(size_t) c - 1], cut_.devices[(size_t) c]) ? 1 : 0;
+        }
+        std::string parts;
+        for (int c = 0; c < nc; ++c) {
+            if (c) parts += ", ";
+            parts += "CUDA" + std::to_string(cut_.devices[(size_t) c]) + " L" + std::to_string(cut_.begin(c)) + "-" +
+                     std::to_string(cut_.end(c) - 1);
+            if (c == cut_.head_card()) parts += "+head/drafter";
+            if (c > 0) parts += peer_ok_[(size_t) c] ? " [P2P]" : " [mapped]";
+        }
+        basalt::log::info("basalt gemma4", "gpu-mode split: %s (100%% VRAM experts=%s)", parts.c_str(),
+                          full_experts_fit ? "yes" : "fallback");
+    }
+
+    const int nc = cut_.cards();
+    tiers_.resize((size_t) nc);
+    experts_.resize((size_t) nc);
+    tier_rows_.assign((size_t) nc, nullptr);
+    stage_experts_.assign((size_t) nc, 0);
+    stage_slots_.assign((size_t) nc, 0);
+    kv_pools_.resize((size_t) nc);
+    for (int c = 0; c < nc; ++c) kv_pools_[(size_t) c] = std::make_unique<core::SharedKvPool>();
+    clear_streams_.assign((size_t) nc, nullptr);
+
+    {
+        load_dev_ = device_;
         const TensorRef* t = pack_.find("token_embd.weight");
         if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd.weight is not BF16 [n_embd][n_vocab]");
         core::LoadItem it;
@@ -385,46 +509,47 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
     }
-    if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
-    const TensorRef* down0 = pack_.find("blk.0.ffn_down.weight");
-    mlp_nvfp4_ = down0 && down0->type == kTypeNvfp4Planes;
-    if (!(output_norm_ = small("output_norm.weight", (uint64_t) E, reads, file, err))) return fail(err);
-    {   // the router input's unweighted norm
-        std::vector<float> one((size_t) E, 1.f);
-        if (!(ones_ = (float*) device_buf((uint64_t) E * 4)) ||
-            core::device_copy(ones_, one.data(), one.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
-            return fail("out of device memory for the small tables");
-    }
-    // the rotary tables of the two layer kinds, for the longest context the model takes
-    const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
-    for (int kind = 0; kind < 2; ++kind) {
-        const int l = (int) (std::find(g.swa.begin(), g.swa.end(), kind == 0) - g.swa.begin()) % g.n_layers;
-        const LayerShape sh = g.shape(l);
-        std::vector<float> lo(rope_lo_floats(sh.hd)), hi(rope_hi_floats(sh.hd, want));
-        rope_tables(sh.hd, sh.rot, kind == 0 ? g.rope_base_swa : g.rope_base, want, lo.data(), hi.data());
-        float* dl = (float*) device_buf(lo.size() * 4);
-        float* dh = (float*) device_buf(hi.size() * 4);
-        if (!dl || !dh || core::device_copy(dl, lo.data(), lo.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
-            core::device_copy(dh, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
-            return fail("out of device memory for the rotary tables");
-        (kind == 0 ? rope_swa_ : rope_full_) = {dl, dh};
-    }
+
+    ones_.assign((size_t) nc, nullptr);
+    rope_swa_.assign((size_t) nc, RopeTab{});
+    rope_full_.assign((size_t) nc, RopeTab{});
     {
-        const TensorRef* t = pack_.find("blk.0.ffn_down.weight");
-        if (!t || t->shape.size() != 2) return fail("blk.0.ffn_down.weight is missing");
-        n_ff_pad_ = (int64_t) t->shape[0];
-        if (n_ff_pad_ < g.n_ff || n_ff_pad_ % 128) return fail("the MLP's padded width is not a multiple of 128 at least its width");
-        if (mlp_nvfp4_ && (n_ff_pad_ % 256 || E % 256))   // the prompt's FP4 products take K in multiples of 256
-            return fail("an NVFP4 MLP whose widths are not multiples of 256");
+        std::vector<float> one((size_t) E, 1.f);
+        std::vector<float> lo_tab[2], hi_tab[2];
+        for (int kind = 0; kind < 2; ++kind) {
+            const int l = (int) (std::find(g.swa.begin(), g.swa.end(), kind == 0) - g.swa.begin()) % g.n_layers;
+            const LayerShape sh = g.shape(l);
+            lo_tab[kind].resize(rope_lo_floats(sh.hd));
+            hi_tab[kind].resize(rope_hi_floats(sh.hd, want));
+            rope_tables(sh.hd, sh.rot, kind == 0 ? g.rope_base_swa : g.rope_base, want, lo_tab[kind].data(), hi_tab[kind].data());
+        }
+        for (int c = 0; c < nc; ++c) {
+            load_dev_ = device_of(c);
+            const core::OnDevice on(load_dev_);
+            if (!(ones_[(size_t) c] = (float*) device_buf((uint64_t) E * 4)) ||
+                core::device_copy(ones_[(size_t) c], one.data(), one.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("out of device memory for the small tables");
+            for (int kind = 0; kind < 2; ++kind) {
+                float* dl = (float*) device_buf(lo_tab[kind].size() * 4);
+                float* dh = (float*) device_buf(hi_tab[kind].size() * 4);
+                if (!dl || !dh ||
+                    core::device_copy(dl, lo_tab[kind].data(), lo_tab[kind].size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                    core::device_copy(dh, hi_tab[kind].data(), hi_tab[kind].size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fail("out of device memory for the rotary tables");
+                (kind == 0 ? rope_swa_[(size_t) c] : rope_full_[(size_t) c]) = {dl, dh};
+            }
+        }
     }
 
     layers_.assign((size_t) g.n_layers, LayerWeights{});
     layer_bytes_.clear();
     for (int l = 0; l < g.n_layers; ++l) {
+        const int c = card_of(l);
+        load_dev_ = device_of(c);
         LayerWeights& w = layers_[(size_t) l];
         const std::string b = "blk." + std::to_string(l) + ".";
         w.sh = g.shape(l);
-        w.rope = w.sh.window > 0 ? rope_swa_ : rope_full_;
+        w.rope = w.sh.window > 0 ? rope_swa_[(size_t) c] : rope_full_[(size_t) c];
         const uint64_t before = weight_bytes_;
         const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd, kd = (int64_t) w.sh.n_kv * w.sh.hd;
         auto S = [&](const char* suffix, uint64_t floats) { return small(b + suffix, floats, reads, file, err); };
@@ -453,13 +578,15 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             return fail("MXFP8 experts need a hidden size that is a multiple of 128 (layer " + std::to_string(l) + ")");
         if (el.blob_bytes != basalt::kernels::native_expert_layout(el.gu_type, el.d_type, E, g.n_ff_exp).bytes)
             return fail("experts.layout: the blobs of layer " + std::to_string(l) + " are not the size of their type");
-        mxfp8_experts_ = mxfp8_experts_ || el.gu_type == kTypeMxfp8;
         w.gu_type = el.gu_type;
         w.d_type = el.d_type;
         w.blob_bytes = el.blob_bytes;
     }
 
-    // the assistant drafter, when the pack has one and the verify window drafts
+    load_dev_ = head_device();
+    if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
+    if (!(output_norm_ = small("output_norm.weight", (uint64_t) E, reads, file, err))) return fail(err);
+
     if (req.spec >= 2 && g.drafter.present) {
         const DrafterGeometry& dg = g.drafter;
         auto d = std::make_unique<DrafterWeights>();
@@ -470,12 +597,16 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             if (!t || t->shape.size() != 2) return fail("assistant.blk.0.ffn_down.weight is missing");
             d->n_ff_pad = (int64_t) t->shape[0];
         }
+        int last_swa = -1, last_full = -1;
+        for (int l = 0; l < g.n_layers; ++l) (g.swa[(size_t) l] ? last_swa : last_full) = l;
+        if (cut_.split() && (card_of(last_swa) != head_card() || card_of(last_full) != head_card())) {
+            return fail("gpu-mode split: the last card must hold the final sliding and full layers (" +
+                        std::to_string(last_swa) + ", " + std::to_string(last_full) + ") for the assistant drafter");
+        }
         if (!mat("assistant.pre_proj", DE, 2 * E, reads, file, d->pre, err) || !mat("assistant.post_proj", E, DE, reads, file, d->post, err) ||
             !mat("assistant.head", V, DE, reads, file, d->head, err, true) ||
             !(d->out_norm = small("assistant.output_norm.weight", (uint64_t) DE, reads, file, err)))
             return fail(err);
-        int last_swa = -1, last_full = -1;
-        for (int l = 0; l < g.n_layers; ++l) (g.swa[(size_t) l] ? last_swa : last_full) = l;
         for (int l = 0; l < dg.n_layers; ++l) {
             DrafterLayer w;
             const bool sw = dg.swa[(size_t) l];
@@ -483,7 +614,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             if (w.source < 0) return fail("the drafter reads a kind of layer the model does not have");
             w.sh = g.shape(w.source);
             w.sh.n_head = dg.n_head;
-            w.rope = sw ? rope_swa_ : rope_full_;
+            w.rope = sw ? rope_swa_[(size_t) head_card()] : rope_full_[(size_t) head_card()];
             const std::string b = "assistant.blk." + std::to_string(l) + ".";
             const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd;
             auto S = [&](const char* suffix, uint64_t floats) { return small(b + suffix, floats, reads, file, err); };
@@ -498,80 +629,85 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         }
         drafter_ = std::move(d);
     }
+    load_dev_ = device_;
 
-    // [vision] the image encoder staged before the context is sized; it keeps none of the card: a request's pictures borrow
-    // their region from the prompt path's buffers (lend_room) and give it back (refill). Only what those do not cover of
-    // the region stays free beside the caches. What staging leaves on the card (the encoder's kernels, stream and product
-    // handle) comes out of the card's spare, which is there for the kernels' modules.
-    uint64_t vision_room = 0, vision_modules = 0;
-    if (req.vision) {
-        size_t before = 0, after = 0, total = 0;
-        basalt::core::gpu_mem_info(&before, &total);
-        if (!vis_.stage(pack_.vision, g.n_embd, g.image_cells, err)) return fail("vision: " + err);
-        basalt::core::gpu_mem_info(&after, &total);
-        vision_modules = std::min<uint64_t>(before > after ? before - after : 0, kCardSpare / 4);
-        const uint64_t region = vis_.region_bytes(), lent = PromptPath::bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_);
-        vision_room = region > lent ? region - lent : 0;
-        vis_.set_lender({[this](uint64_t bytes, std::string& e) { return lend_room(bytes, e); }, [this] { refill(); }});
-        basalt::log::info("basalt gemma4", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
-                          "card's spare), a request's pictures take %.2f GiB of the card while they are read, lent by the prompt "
-                          "path's buffers (%.2f GiB)",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
-                          (double) region / (double) kGiB, (double) lent / (double) kGiB);
-    }
-
-    // the context: what the weights leave, less the card's spare
-    if (want < 1024 || (g.context_length > 0 && want > g.context_length))
-        return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
-    const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kGemma4Reserve.mib, 0);
-    program::log_vram_reserve("basalt gemma4", reserve);
-    const uint64_t asked = (uint64_t) reserve.mib * kMiB;
-    card_spare_ = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
-    vision_room_ = vision_room;
-    const uint64_t spare = card_spare_ + vision_room_;
-    VramRoom room;
-    if (!read_gemma4_room(card_spare_, vision_room_, room, err)) return fail(err);
-    const uint64_t free_b = room.plan_free;
-    const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    // the experts' least: top-k slots in every layer and a prompt's staging of every expert (two layers' worth)
-    // a session costs nothing idle: the pool holds one of the whole context (the experts' tier takes what that leaves), and
-    // with --kv-pool full|N the floor held beside it; the slots past the first are made in attach while the card has room
-    pool_spare_ = spare;
-    const uint64_t one_conv = shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, (int) n_sess) + spare + kSessionOwn +
-                              (session_bytes(g, want, kv_) - kSessionFixed);
-    // --kv-pool full|N: the floor's pages (past the first conversation's, which `one_conv` counts) come before the expert
-    // tier, which keeps its least placement beside them; a floor past what the card has left for it is refused with the
-    // count that fits (model::plan_kv_floor, as --gpu-plan lays it out)
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
-    floor_shape_ = kv_floor_shape(pack_, kv_, drafter_ != nullptr, want, (int) n_sess, gran);
-    if (one_conv > free_b)
-        return {model::Status::Error, core::refuse_settings(context_refusal(want, one_conv, card_spare_, free_b, kv_))};
-    const uint64_t one_cells = floor_shape_.plan.conv(want);
-    std::vector<model::KvFloorLaid> laid;
-    if (const std::string e = model::plan_kv_floor(req.kv_floor, {{floor_shape_, free_b - one_conv, UINT64_MAX, 0, one_cells}}, laid); !e.empty())
-        return {model::Status::Error, e};
-    floor_bytes_ = laid[0].bytes;
-    floor_extra_ = laid[0].extra;
-    const uint64_t need = one_conv + floor_extra_;
-    ctx_ = want;
-    uint64_t experts = 0;
-    if (g.moe()) {   // the tier: the card's experts beside what the context needs, the rest in RAM
-        if (!open_tier(req, need, free_b, reads, err)) return fail(err);
-        for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) experts += c.bytes;
+    pool_spares_.clear();
+    floor_shapes_.clear();
+    floor_extras_.clear();
+    std::vector<model::KvFloorAt> at;
+    std::vector<uint64_t> card_free((size_t) nc, 0), card_one_conv((size_t) nc, 0);
+
+    for (int c = 0; c < nc; ++c) {
+        const core::OnDevice on(device_of(c));
+        const int l0 = cut_.begin(c), l1 = cut_.end(c);
+        const bool is_head = (c == head_card());
+        size_t free_b = 0, total_b = 0;
+        basalt::core::gpu_mem_info(&free_b, &total_b);
+        const uint64_t spare = (c == 0 ? main_spare : kSplitMargin);
+        const uint64_t one_conv =
+            cut_.split()
+                ? split_card_scratch_bytes(pack_, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, n_sess, is_head) + spare +
+                      (session_bytes(g, want, kv_, l0, l1, false) - kSessionFixed)
+                : shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, n_sess) + spare + kSessionOwn +
+                      (session_bytes(g, want, kv_, l0, l1, true) - kSessionFixed);
+        uint64_t taken = 0;
+        for (int k = 0; k < c; ++k)
+            if (device_of(k) == device_of(c)) taken += card_one_conv[(size_t) k];
+        const uint64_t eff_free = free_b > taken ? free_b - taken : 0;
+        if (one_conv > eff_free) {
+            return {model::Status::Error,
+                    core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
+                                          " MiB on CUDA" + std::to_string(device_of(c)) + ", " + std::to_string(eff_free >> 20) +
+                                          " MiB available; lower --max-context or use --kv fp8")};
+        }
+        core::KvFloorShape shape = kv_floor_shape(pack_, kv_, drafter_ != nullptr, want, n_sess, gran, l0, l1, is_head);
+        if (cut_.split()) shape.label = "CUDA" + std::to_string(device_of(c));
+        const uint64_t one_cells = shape.plan.conv(want);
+        at.push_back({shape, eff_free - one_conv, UINT64_MAX, 0, one_cells});
+        pool_spares_.push_back(spare);
+        floor_shapes_.push_back(shape);
+        card_free[(size_t) c] = eff_free;
+        card_one_conv[(size_t) c] = one_conv;
     }
+
+    std::vector<model::KvFloorLaid> laid;
+    if (const std::string e = model::plan_kv_floor(req.kv_floor, at, laid); !e.empty()) return {model::Status::Error, e};
+    for (const model::KvFloorLaid& l : laid) floor_extras_.push_back(l.extra);
+    ctx_ = want;
+
+    uint64_t total_exp_vram = 0, total_exp_ram = 0;
+    int64_t total_exp_slots = 0;
+    if (g.moe()) {
+        for (int c = 0; c < nc; ++c) {
+            const uint64_t need = card_one_conv[(size_t) c] + floor_extras_[(size_t) c];
+            const core::OnDevice on(device_of(c));
+            size_t free_now = 0, total_now = 0;
+            basalt::core::gpu_mem_info(&free_now, &total_now);
+            uint64_t later_need = 0;
+            for (int k = c + 1; k < nc; ++k)
+                if (device_of(k) == device_of(c)) later_need += card_one_conv[(size_t) k] + floor_extras_[(size_t) k];
+            const uint64_t avail = free_now > later_need ? free_now - later_need : 0;
+            if (!open_tier_card(c, req, need, avail, reads, err)) return fail(err);
+            for (const core::ExpertTier::CardSlots& cs : tiers_[(size_t) c]->slots_by_card()) total_exp_vram += cs.bytes;
+            total_exp_ram += tiers_[(size_t) c]->ram_bytes();
+            total_exp_slots += tiers_[(size_t) c]->gpu_slots();
+        }
+    }
+
     int n_mx = 0;
     for (const ExpertLayer& el : pack_.experts) n_mx += el.gu_type == kTypeMxfp8;
     const std::string fmt = n_mx == 0 ? "NVFP4" : n_mx == (int) pack_.experts.size() ? "MXFP8"
                                                 : "NVFP4, MXFP8 at " + std::to_string(n_mx) + " layers";
-    char ex[160] = "";
+    char ex[200] = "";
     if (g.moe())
-        std::snprintf(ex, sizeof ex, ", experts (%s) %.2f GiB on the card (%lld of %d a layer), %.2f GiB in RAM", fmt.c_str(),
-                      (double) experts / (double) kGiB, (long long) (tier_->gpu_slots() / g.n_layers), g.n_expert,
-                      (double) tier_->ram_bytes() / (double) kGiB);
+        std::snprintf(ex, sizeof ex, ", experts (%s) %.2f GiB on %d card(s) (%lld/%d slots), %.2f GiB in RAM", fmt.c_str(),
+                      (double) total_exp_vram / (double) kGiB, nc, (long long) total_exp_slots, g.n_layers * g.n_expert,
+                      (double) total_exp_ram / (double) kGiB);
     basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in %s; context "
-                      "%lld x %llu sessions, %s KV",
+                      "%lld x %d sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
                       (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
@@ -579,37 +715,36 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
 }
 
 model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
-    {
+    const int nc = cut_.cards();
+    for (int c = 0; c < nc; ++c) {
+        const core::OnDevice on(device_of(c));
+        if (tiers_[(size_t) c]) {
+            std::string err;
+            if (!tiers_[(size_t) c]->attach(err) ||
+                !(experts_[(size_t) c] = TierExperts::make(*this, *tiers_[(size_t) c], c, cut_.begin(c),
+                                                           cut_.end(c) - cut_.begin(c), device_of(c), tier_rows_[(size_t) c],
+                                                           tier_max_rows_, err)))
+                return {model::Status::Error, "gemma4: " + err};
+        }
         int lo = 0, hi = 0;
         cudaDeviceGetStreamPriorityRange(&lo, &hi);
-        if (cudaStreamCreateWithPriority(&clear_stream_, cudaStreamNonBlocking, hi) != cudaSuccess)
-            return {model::Status::Error, "gemma4: cannot create a stream"};
+        if (cudaStreamCreateWithPriority(&clear_streams_[(size_t) c], cudaStreamNonBlocking, hi) != cudaSuccess)
+            return {model::Status::Error, "gemma4: cannot create a stream on CUDA" + std::to_string(device_of(c))};
     }
-    const auto tier_gpu_bytes = [&]() -> uint64_t {
-        if (!tier_) return 0;
-        uint64_t b = 0;
-        for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) b += c.bytes;
-        return b;
-    };
-    const uint64_t lendable_pre =
-        (tier_ && tier_->main_card_homes() == 0 && !tier_->frozen() && tier_->partial_lend()) ? tier_gpu_bytes() : 0;
-    const uint64_t stage_keep =
-        (tier_ && tier_->main_card_homes() == 0) ? 2 * (uint64_t) pack_.geo.n_expert * stage_slot_ + 4096 : 0;
-    if (tier_ && lendable_pre == 0) {
-        std::string err;
-        if (!tier_->attach(err) ||
-            !(experts_ = TierExperts::make(geo(), stage_experts() > 0, *tier_, tier_rows_, tier_max_rows_, err)))
-            return {model::Status::Error, "gemma4: " + err};
-    }
+
     for (int i = 0; i < std::max(req.sessions, 1); ++i) {
-        // with the KV pool a slot costs only its own small buffers idle: slots past the first are made while the pool keeps
-        // one conversation of the whole context (running slots share it; a long conversation preempts the newest)
         if (i > 0) {
-            uint64_t room = 0; std::string rerr;
-            if (!pool_room(room, rerr)) return {model::Status::Error, "gemma4: " + rerr};
-            const uint64_t avail = room + lendable_pre;
-            const uint64_t usable = avail > stage_keep ? avail - stage_keep : avail;
-            if (usable < floor_shape_.plan.conv(ctx_) + kSessionGraphs + kSessionOwn + floor_extra_) {
+            bool fits = true;
+            for (int c = 0; c < nc; ++c) {
+                const uint64_t need = floor_shapes_[(size_t) c].plan.conv(ctx_) + kSessionGraphs +
+                                      (c == head_card() ? kSessionOwn : 0) + floor_extras_[(size_t) c];
+                if (pool_room(c) < need) {
+                    fits = false;
+                    break;
+                }
+            }
+            if (!fits) {
+
                 basalt::log::info("basalt gemma4", "%d slots of %d: the next would leave the KV pool short of one conversation of the "
                                   "whole context", i, req.sessions);
                 break;
@@ -622,53 +757,41 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
     }
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
-    {
-        uint64_t room = 0; std::string rerr;
-        if (!pool_room(room, rerr)) return {model::Status::Error, "gemma4: " + rerr};
-        const uint64_t avail = room + lendable_pre;
-        const uint64_t budget = avail > stage_keep ? avail - stage_keep : avail;
-        const core::KvFloorPlan one{1, ctx_, [&](int64_t p) { return floor_shape_.plan.conv(p) + kSessionGraphs; }};
-        if (std::string e = core::kv_pool_context_refusal("", one, budget); !e.empty()) return {model::Status::Error, e};
-        kv_pool_.pool.set_budget(budget);
-        if (kv_floor_ != 0) {   // --kv-pool full|N: the floor's pages are held now, the tier having left room for them
-            core::KvFloorShape held = floor_shape_;
+
+    uint64_t total_budget = 0;
+    for (int c = 0; c < nc; ++c) {
+        const core::OnDevice on(device_of(c));
+        const uint64_t budget = pool_room(c);
+        const core::KvFloorShape& shape = floor_shapes_[(size_t) c];
+        const core::KvFloorPlan one{1, ctx_, [&](int64_t p) { return shape.plan.conv(p) + kSessionGraphs; }};
+        const std::string label = cut_.split() ? ("CUDA" + std::to_string(device_of(c))) : "";
+        if (std::string e = core::kv_pool_context_refusal(label, one, budget); !e.empty()) return {model::Status::Error, e};
+        kv_pools_[(size_t) c]->pool.set_budget(budget);
+        if (kv_floor_ != 0) {
+            core::KvFloorShape held = shape;
+
             held.after = 0;
             std::string e;
-            if (!core::hold_kv_floor(kv_pool_, kv_floor_, held, budget, e, true) ||
-                !core::check_kv_floors({{&kv_pool_, (uint64_t) held.plan.slots * kSessionGraphs}}, e))
+            if (!core::hold_kv_floor(*kv_pools_[(size_t) c], kv_floor_, held, budget, e, true) ||
+                !core::check_kv_floors({{kv_pools_[(size_t) c].get(), (uint64_t) held.plan.slots * kSessionGraphs}}, e))
                 return {model::Status::Error, e};
         }
+        total_budget += budget;
     }
-    if (tier_ && !experts_) {
-        std::string err;
-        if (!tier_->attach(err) ||
-            !(experts_ = TierExperts::make(geo(), stage_experts() > 0, *tier_, tier_rows_, tier_max_rows_, err)))
-            return {model::Status::Error, "gemma4: " + err};
-    }
-    {
-        uint64_t room = 0; std::string rerr;
-        if (!pool_room(room, rerr)) return {model::Status::Error, "gemma4: " + rerr};
-        const uint64_t held = kv_pool_.reservoir.free_bytes();
-        const uint64_t lendable_post =
-            (tier_ && tier_->main_card_homes() == 0 && !tier_->frozen() && tier_->partial_lend()) ? tier_gpu_bytes() : 0;
-        const uint64_t raw = room + held + lendable_post;
-        const uint64_t budget = raw > stage_keep ? raw - stage_keep : raw;
-        kv_pool_.pool.set_budget(budget);
-        const int64_t pool_tokens = (int64_t) (budget / std::max<uint64_t>(position_bytes(), 1));
-        elastic_room_bytes_ = (lendable_post > 0 && budget > held) ? budget - held : 0;
-        elastic_room_tokens_ = std::min<int64_t>(pool_tokens, (int64_t) sessions.size() * ctx_);
-        basalt::log::info("basalt gemma4", "KV pool: %.2f GiB%s for the running slots' logits (%.0f MiB each at least), rings and cells, "
-                          "%lld positions in all (%.1f KiB each)", (double) budget / (double) kGiB,
-                          elastic_room_bytes_ > 0 ? " elastic" : "", (double) least_ / (double) kMiB,
-                          (long long) pool_tokens, (double) position_bytes() / 1024.0);
-    }
+    basalt::log::info("basalt gemma4", "KV pool: %.2f GiB across %d card(s) for logits (%.0f MiB each at least), rings and cells, "
+                      "%lld positions in all (%.1f KiB each)", (double) total_budget / (double) kGiB, nc,
+                      (double) least_ / (double) kMiB, (long long) (total_budget / std::max<uint64_t>(position_bytes(), 1)),
+                      (double) position_bytes() / 1024.0);
+
     return {};
 }
 
-uint64_t Gemma4Model::position_bytes() const {
+uint64_t Gemma4Model::position_bytes(int card) const {
     const Geometry& g = pack_.geo;
+    const int l0 = card < 0 ? 0 : cut_.begin(card);
+    const int l1 = card < 0 ? g.n_layers : cut_.end(card);
     uint64_t n = 0;
-    for (int l = 0; l < g.n_layers; ++l)
+    for (int l = l0; l < l1; ++l)
         if (!g.swa[(size_t) l]) {
             const LayerShape s = g.shape(l);
             n += (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv_) * (s.one ? 1 : 2);
@@ -676,21 +799,41 @@ uint64_t Gemma4Model::position_bytes() const {
     return n;
 }
 
-bool Gemma4Model::experts_off() const { return experts_ && experts_->off_card(); }
+bool Gemma4Model::experts_off() const {
+    for (const auto& ex : experts_)
+        if (ex && ex->off_card()) return true;
+    return false;
+}
 
 int Gemma4Model::window_rows() const {
     return gemma4::window_rows(sessions(), true);
 }
 
-bool Gemma4Model::pool_room(uint64_t& room, std::string& err) const {
+bool Gemma4Model::pool_room(uint64_t& room, std::string& err, int card) const {
+    const core::OnDevice on(device_of(card));
+    if (!on.ok()) {
+        err = "cannot select device " + std::to_string(device_of(card));
+        (void) cudaGetLastError();
+        return false;
+    }
+    const uint64_t sp = pool_spare(card);
+    const uint64_t vr = (card == 0) ? vision_room_ : 0;
+    const uint64_t cs = sp > vr ? sp - vr : 0;
     VramRoom r;
-    if (!read_gemma4_room(card_spare_, vision_room_, r, err)) return false;
+    if (!read_gemma4_room(cs, vr, r, err)) return false;
     room = r.avail;
     return true;
 }
 
-// [vision] ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until refill.
+uint64_t Gemma4Model::pool_room(int card) const {
+    uint64_t room = 0;
+    std::string err;
+    if (pool_room(room, err, card)) return room;
+    return 0;
+}
+
 bool Gemma4Model::lend_room(uint64_t bytes, std::string& err) {
+    const core::OnDevice on(device_);
     if (prompt_) {
         prompt_->park();
         parked_ = true;
@@ -709,15 +852,15 @@ bool Gemma4Model::lend_room(uint64_t bytes, std::string& err) {
     };
     if (!probe()) return false;
     if (avail_b >= bytes) return true;
-    if (tier_ && tier_->main_card_homes() == 0 && !tier_->frozen()) {
+    if (!tiers_.empty() && tiers_[0] && tiers_[0]->main_card_homes() == 0 && !tiers_[0]->frozen()) {
         cudaDeviceSynchronize();
-        tier_->settle();
-        tier_->shrink();
+        tiers_[0]->settle();
+        tiers_[0]->shrink();
         vis_lent_ = true;
         if (!probe()) return false;
         if (avail_b >= bytes) return true;
-        if (!(tier_->partial_lend() && (avail_b > 0 ? tier_->lend_bytes(bytes - avail_b) : tier_->lend(bytes))))
-            tier_->lend_all();
+        if (!(tiers_[0]->partial_lend() && (avail_b > 0 ? tiers_[0]->lend_bytes(bytes - avail_b) : tiers_[0]->lend(bytes))))
+            tiers_[0]->lend_all();
         if (!probe()) return false;
         if (avail_b >= bytes) return true;
     }
@@ -729,22 +872,22 @@ bool Gemma4Model::lend_room(uint64_t bytes, std::string& err) {
 }
 
 void Gemma4Model::refill() {
+    const core::OnDevice on(device_);
     if (parked_) {
         parked_ = false;
         std::string err;
         if (prompt_ && !prompt_->unpark(err)) {
-            // no prompt may run without them: the card is out of memory it just had
             basalt::log::error("basalt gemma4", "the prompt path's buffers lent to the image encoder cannot come back to the card: %s",
                                err.c_str());
             std::abort();
         }
     }
-    if (vis_lent_ && tier_) {
+    if (vis_lent_ && !tiers_.empty() && tiers_[0]) {
         vis_lent_ = false;
         std::string e;
-        if (!tier_->reclaim(e, /*restore=*/true))
+        if (!tiers_[0]->reclaim(e, /*restore=*/true))
             basalt::log::warn("basalt gemma4", "the expert tier stays small after vision: %s", e.c_str());
-        tier_->grow();
+        tiers_[0]->grow();
     }
 }
 
@@ -752,14 +895,8 @@ void Gemma4Model::refill() {
 
 namespace basalt::models::gemma4 {
 
-// The dry run of a start (memory_plan.hpp): plan()'s weights from the pack's tensor table, its context check against what
-// they leave, and the expert tier's homes (open_tier) from the room past the context's need.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
-    if (ask.cards.size() != 1) {
-        p.reason = "gemma4: the dry run covers one card";
-        return;
-    }
     struct Read {
         Pack pack;
         std::string err;
@@ -775,30 +912,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const KvType kv = parse_kv(ask.kv);
     const bool drafter = req.spec >= 2 && g.drafter.present;
-    p.kv = ask.kv;
-    p.context = want;
-    p.longest = g.context_length;
-    model::CardMemory c;
-    c.device = ask.cards[0].device;
-    c.role = "main";
-    c.free = ask.cards[0].free;
-    c.total = ask.cards[0].total;
-    // every tensor of the text stack goes to the card one allocation each; the embedding to mapped host memory, the
-    // assistant drafter's only when it drafts
-    for (const auto& [name, t] : pack.tensors) {
-        if (name == "token_embd.weight") {
-            p.host.pinned += t.bytes;
-            continue;
-        }
-        if (name.starts_with("assistant.") && !drafter) continue;
-        c.weights += core::cuda_malloc_bytes(t.bytes);
-    }
-    c.weights += core::cuda_malloc_bytes((uint64_t) g.n_embd * 4);   // the router input's norm of ones
-    for (int kind = 0; kind < 2; ++kind) {   // the rotary tables of the two layer kinds
-        const int l = (int) (std::find(g.swa.begin(), g.swa.end(), kind == 0) - g.swa.begin()) % g.n_layers;
-        const int hd = g.shape(l).hd;
-        c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(hd, want) * 4);
-    }
     const TensorRef* down0 = pack.find("blk.0.ffn_down.weight");
     if (!down0 || down0->shape.size() != 2) {
         p.reason = "gemma4: blk.0.ffn_down.weight is missing";
@@ -808,6 +921,38 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const bool mlp_nvfp4 = down0->type == kTypeNvfp4Planes;
     bool mxfp8 = false;
     for (const ExpertLayer& el : pack.experts) mxfp8 = mxfp8 || el.gu_type == kTypeMxfp8;
+    p.kv = ask.kv;
+    p.context = want;
+    p.longest = g.context_length;
+
+    if (ask.cards.size() > 1 && req.gpus.mode == program::GpuMode::Split) {
+        plan_split_memory(ask, pack, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, drafter, p);
+        return;
+    }
+    if (ask.cards.size() != 1) {
+        p.reason = "gemma4: the dry run covers one card or --gpu-mode split";
+        return;
+    }
+
+    model::CardMemory c;
+    c.device = ask.cards[0].device;
+    c.role = "main";
+    c.free = ask.cards[0].free;
+    c.total = ask.cards[0].total;
+    for (const auto& [name, t] : pack.tensors) {
+        if (name == "token_embd.weight") {
+            p.host.pinned += t.bytes;
+            continue;
+        }
+        if (name.starts_with("assistant.") && !drafter) continue;
+        c.weights += core::cuda_malloc_bytes(t.bytes);
+    }
+    c.weights += core::cuda_malloc_bytes((uint64_t) g.n_embd * 4);
+    for (int kind = 0; kind < 2; ++kind) {
+        const int l = (int) (std::find(g.swa.begin(), g.swa.end(), kind == 0) - g.swa.begin()) % g.n_layers;
+        const int hd = g.shape(l).hd;
+        c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(hd, want) * 4);
+    }
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kGemma4Reserve.mib, 0);
     c.reserve = (uint64_t) reserve.mib * kMiB;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
@@ -833,7 +978,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     } else if (need > free_b) {
         p.why = context_refusal(want, need, c.reserve, free_b, kv);
     } else {
-        // the start's KV floor (--kv-pool full|N), held before the tier: what it holds and its refusal, the start's own call
         std::vector<model::KvFloorLaid> laid;
         p.why = model::plan_kv_floor(req.kv_floor, {{shape, free_b - need, UINT64_MAX, 0, shape.plan.conv(want)}}, laid);
         extra = laid[0].extra;
@@ -879,8 +1023,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.host.expert_bytes = blobs * (uint64_t) (g.n_expert - h);
         }
     }
-    // the attach-time check (Gemma4Model::attach): the tier and the sessions placed, the pool's budget is what the card has
-    // left above the spare (plus lendable expert copies when all experts fit in RAM)
     if (p.why.empty()) {
         const uint64_t placed = attach_b + (lendable ? stage_keep : c.expert_bytes + (c.workspace - shared)) + c.reserve;
         const uint64_t budget = free_b > placed ? free_b - placed : 0;
@@ -888,7 +1030,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.why = core::kv_pool_context_refusal("", one, budget);
         if (p.why.empty() && req.kv_floor != 0) {
             core::KvFloorShape held = shape;
-            held.after = 0;   // the tier is placed
+            held.after = 0;
             std::vector<model::KvFloorLaid> laid;
             p.why = model::plan_kv_floor(req.kv_floor, {{held, budget, budget, (uint64_t) held.plan.slots * kSessionGraphs, 0}}, laid);
         }

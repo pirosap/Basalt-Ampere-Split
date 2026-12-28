@@ -29,10 +29,10 @@ struct Geometry;
 class TierExperts {
 public:
     ~TierExperts();
-    /// `rows`: mapped host rows [max_rows * g.n_used][n_embd] the host's pairs land in. `max_rows`: the widest window
-    /// (up to kBatchRows). `staged`: prompts stage the experts off the card.
-    static std::unique_ptr<TierExperts> make(const Geometry& g, bool staged, core::ExpertTier& tier, float* rows, int max_rows,
-                                             std::string& err);
+    /// `rows`: mapped host rows [max_rows * g.n_used][n_embd] the host's pairs land in.
+    /// In --gpu-mode split, each card owns a contiguous layer slice [layer0, layer0 + n_layers) on `device`.
+    static std::unique_ptr<TierExperts> make(const Gemma4Model& m, core::ExpertTier& tier, int card, int layer0, int n_layers,
+                                             int device, float* rows, int max_rows, std::string& err);
 
     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
     bool off_card() const;

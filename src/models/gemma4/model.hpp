@@ -1,6 +1,5 @@
-// src/models/gemma4/model.hpp - a loaded Gemma 4 pack: every weight on the main card (the projections FP8 E4M3 with a
-// scale per matrix, or the MLP's NVFP4 planes, the experts of a layer in one run of NVFP4 blobs, the head FP8 rows with a
-// scale per row), the token embedding in mapped host memory.
+// src/models/gemma4/model.hpp - a loaded Gemma 4 pack: every weight on its card (one card, or layers split across up to
+// kSplitCards cards with output head and assistant drafter on the last card), the token embedding in mapped host memory.
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
@@ -11,12 +10,14 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 #include "models/gemma4/pack.hpp"
+#include "models/gemma4/split.hpp"
 #include "models/gemma4/vision_encoder.hpp"   // [vision]
 
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::gemma4 {
@@ -36,7 +37,7 @@ struct Mat {
 
 struct LayerWeights {
     LayerShape sh;
-    RopeTab rope;                         ///< the layer kind's rotary tables
+    RopeTab rope;                         ///< the layer kind's rotary tables (on this layer's card)
     const float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr;
     const float *ffn_norm = nullptr, *post_ffw = nullptr, *scalar = nullptr;
     Mat q, k, v, o, gate, up, down;       ///< v empty on a layer whose keys are its values; the MLP's three FP8 or NVFP4
@@ -47,13 +48,13 @@ struct LayerWeights {
     int gu_type = 0, d_type = 0;
 };
 
-/// The room of the tier's slots: one in every layer, and the largest (256-byte aligned, as the tier lays them out).
+/// The room of the tier's slots: one in every layer of a slice, and the largest (256-byte aligned).
 struct ExpertRoom {
     uint64_t one_each = 0, slot = 0;
 };
 
 /// One layer of the assistant drafter: its queries read the keys and values of the model's last layer of its kind
-/// (`source`), at the anchor's position.
+/// (`source`), at the anchor's position (both source layers live on the head card).
 struct DrafterLayer {
     LayerShape sh;
     int source = 0;
@@ -91,64 +92,73 @@ public:
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
+    const CardCut& cut() const { return cut_; }
+    int card_of(int l) const { return cut_.card_of(l); }
+    int device_of(int card) const { return cut_.device_of(card); }
+    int head_card() const { return cut_.head_card(); }
+    int head_device() const { return cut_.head_device(); }
+    /// True iff verified CUDA P2P access is active from card (c-1) to card c (false for c==0 or --diag-gpu-same).
+    bool peer_access(int card) const { return card > 0 && (size_t) card < peer_ok_.size() && peer_ok_[(size_t) card] != 0; }
     bool mxfp8_experts() const { return mxfp8_experts_; }   ///< some layer's experts are MXFP8
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const uint16_t* embedding() const { return embd_dev_; }   ///< BF16 [n_vocab][n_embd], mapped host memory or VRAM fallback
-    const Mat& head() const { return head_; }               ///< rows n_vocab, a scale per row
-    const float* output_norm() const { return output_norm_; }
-    const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm
+    const Mat& head() const { return head_; }                 ///< rows n_vocab, a scale per row (on head_device())
+    const float* output_norm() const { return output_norm_; } ///< on head_device()
+    const float* ones(int card = 0) const { return ones_[(size_t) card]; }   ///< [n_embd] of 1 on `card`
     int64_t n_ff_pad() const { return n_ff_pad_; }            ///< the MLP's inner width as the products read it
     bool mlp_nvfp4() const { return mlp_nvfp4_; }             ///< the MLP's projections are NVFP4 planes (else FP8)
     KvType kv_type() const { return kv_; }
     int device() const { return device_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     const model::LoadRequest& flags() const { return flags_; }
-    /// The assistant drafter; null without one in the pack or with --spec below 2.
+    /// The assistant drafter (on head_device()); null without one in the pack or with --spec below 2.
     const DrafterWeights* drafter() const { return drafter_.get(); }
     /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests.
     ImageEncoder& encoder() const { return vis_; }
-    /// [vision] The sessions' prompt path (session.cpp's shared scratch registers it, null once it is gone): its buffers are
-    /// the room the image encoder borrows.
-    void set_prompt(PromptPath* p) const { prompt_ = p; }
-    /// The routed experts' placement (null for a dense model) and their tables and hand-off (experts.hpp).
-    core::ExpertTier* tier() const { return tier_.get(); }
-    TierExperts* experts() const { return experts_.get(); }
-    /// A prompt's staging of the experts off the card: the experts a layer's buffer holds (0: every expert is on the card)
-    /// and the bytes of each.
-    int stage_experts() const { return stage_experts_; }
+    /// [vision] Registers card 0's prompt path as the image encoder's lender.
+    void set_prompt(PromptPath* p, int card = 0) const {
+        if (card == 0) prompt_ = p;
+    }
+    /// The routed experts' placement on `card` (null for a dense model) and their tables/hand-off.
+    core::ExpertTier* tier(int card = 0) const {
+        return (size_t) card < tiers_.size() ? tiers_[(size_t) card].get() : nullptr;
+    }
+    TierExperts* experts(int card = 0) const {
+        return (size_t) card < experts_.size() ? experts_[(size_t) card].get() : nullptr;
+    }
+    std::vector<core::ExpertTier*> all_tiers() const {
+        std::vector<core::ExpertTier*> out;
+        for (const auto& t : tiers_)
+            if (t) out.push_back(t.get());
+        return out;
+    }
+    /// A prompt's staging of the experts off `card`: the experts a layer's buffer holds (0: every expert is on the card).
+    int stage_experts(int card = 0) const { return (size_t) card < stage_experts_.size() ? stage_experts_[(size_t) card] : 0; }
     int tier_max_rows() const { return tier_max_rows_; }
-    uint64_t stage_slot() const { return stage_slot_; }
-    /// A pack served on one card backs every session from a KV pool (model/adapter.hpp kv_back): its full layers' cells as
-    /// its conversation grows, its rings and logits while it holds one.
-    /// Each layer's projection bytes on the card (the server's weight map of a dense pack).
+    uint64_t stage_slot(int card = 0) const { return (size_t) card < stage_slots_.size() ? stage_slots_[(size_t) card] : 0; }
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
-    uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's projection and head bytes (the load log's figure)
-    uint64_t embedding_bytes() const { return (uint64_t) pack_.geo.n_vocab * pack_.geo.n_embd * 2; }   ///< the BF16 token embedding
+    uint64_t weight_bytes() const { return weight_bytes_; }   ///< the cards' projection and head bytes (the load log's figure)
+    uint64_t embedding_bytes() const { return (uint64_t) pack_.geo.n_vocab * pack_.geo.n_embd * 2; }
     bool embedding_in_ram() const { return embd_host_ != nullptr; }
-    /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kMoePairs) and a prompt stages the
-    /// experts through the tier, so windows stay at kRows rows and prompt chunks read between windows.
+    /// True iff some routed expert on any card is off VRAM.
     bool experts_off() const;
-    /// The rows of a batch window (model::batch_window_rows): the sessions' windows of kRows each, at most kBatchRows (kRows
-    /// for a pack with experts without the KV pool or with experts off the card).
     int window_rows() const;
-    core::SharedKvPool& kv_pool() { return kv_pool_; }
-    cudaStream_t clear_stream() const { return clear_stream_; }   ///< new pool pages are cleared here (the greatest priority)
-    /// What a running session takes from the pool at least (set by each session made).
+    core::SharedKvPool& kv_pool(int card = 0) { return *kv_pools_[(size_t) card]; }
+    cudaStream_t clear_stream(int card = 0) const { return clear_streams_[(size_t) card]; }
     void set_least(uint64_t bytes) { least_ = bytes; }
-    uint64_t pool_spare() const { return pool_spare_; }
+    uint64_t pool_spare(int card = 0) const { return (size_t) card < pool_spares_.size() ? pool_spares_[(size_t) card] : 0; }
     std::mutex& kv_back_mu() const { return kv_back_mu_; }
     /// The device memory the pool may take now (false with `err` on a CUDA query failure).
-    bool pool_room(uint64_t& room, std::string& err) const;
+    bool pool_room(uint64_t& room, std::string& err, int card = 0) const;
     uint64_t elastic_room_bytes() const { return elastic_room_bytes_; }
     int64_t elastic_room_tokens() const { return elastic_room_tokens_; }
-    /// The full layers' bytes of one position.
-    uint64_t position_bytes() const;
+    /// The full layers' bytes of one position (card < 0: all layers; else layers on `card`).
+    uint64_t position_bytes(int card = -1) const;
 
 private:
     bool mxfp8_experts_ = false;
-    // [vision] the image encoder's lender: the prompt path's buffers go back to the driver while pictures are read
     bool lend_room(uint64_t bytes, std::string& err);
     void refill();
     mutable PromptPath* prompt_ = nullptr;
@@ -157,22 +167,23 @@ private:
     uint64_t card_spare_ = 0;   ///< the free VRAM the plan keeps beside the caches
     uint64_t vision_room_ = 0;  ///< extra picture region beyond the prompt path's buffers, subtracted from runtime free
     mutable std::mutex kv_back_mu_;
-    ExpertRoom expert_room() const;
-    bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
-    std::unique_ptr<core::ExpertTier> tier_;
-    int64_t kv_floor_ = 0;   // --kv-pool: the tokens held from start (core::kKvFloorFull: every slot at the whole context)
-    core::SharedKvPool kv_pool_;
-    cudaStream_t clear_stream_ = nullptr;
-    uint64_t least_ = 0, pool_spare_ = 0, floor_bytes_ = 0, floor_extra_ = 0, elastic_room_bytes_ = 0;   // floor_extra_: the held floor beyond one conversation
+    ExpertRoom expert_room(int l0, int l1) const;
+    bool open_tier_card(int card, const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
+    std::vector<std::unique_ptr<core::ExpertTier>> tiers_;
+    int64_t kv_floor_ = 0;
+    std::vector<std::unique_ptr<core::SharedKvPool>> kv_pools_;
+    std::vector<cudaStream_t> clear_streams_;
+    uint64_t least_ = 0, elastic_room_bytes_ = 0;
     int64_t elastic_room_tokens_ = 0;
-    core::KvFloorShape floor_shape_;   // the floor the start holds (kv_floor_shape)
-    std::unique_ptr<TierExperts> experts_;
-    float* tier_rows_ = nullptr;   ///< mapped [tier_max_rows_ * n_used][n_embd]: the host's expert rows
-    int stage_experts_ = 0;
+    std::vector<uint64_t> pool_spares_, floor_extras_;
+    std::vector<core::KvFloorShape> floor_shapes_;
+    uint64_t pool_room(int card = 0) const;
+    std::vector<std::unique_ptr<TierExperts>> experts_;
+    std::vector<float*> tier_rows_;
+    std::vector<int> stage_experts_;
     int tier_max_rows_ = kRows;
-    uint64_t stage_slot_ = 0;
+    std::vector<uint64_t> stage_slots_;
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
-    /// An FP8 matrix, or with `nvfp4` an NVFP4-planes one; its bytes added to `bytes`.
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
              bool per_row = false, bool nvfp4 = false);
     void* device_buf(uint64_t bytes);
@@ -180,51 +191,39 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     model::LoadRequest flags_;
+    CardCut cut_;
+    std::vector<uint8_t> peer_ok_;
     std::vector<LayerWeights> layers_;
-    std::vector<void*> dev_;                 ///< every device allocation, freed with the model
-    uint16_t* embd_host_ = nullptr;          ///< pinned, mapped
+    std::vector<std::pair<int, void*>> dev_;   ///< (device, ptr) freed with the model
+    uint16_t* embd_host_ = nullptr;            ///< pinned, mapped, portable
     uint16_t* embd_dev_ = nullptr;
     Mat head_;
     float* output_norm_ = nullptr;
-    float* ones_ = nullptr;
-    RopeTab rope_swa_, rope_full_;
+    std::vector<float*> ones_;
+    std::vector<RopeTab> rope_swa_, rope_full_;
     int64_t n_ff_pad_ = 0;
     bool mlp_nvfp4_ = false;
-    uint64_t weight_bytes_ = 0;              ///< the card's projection and head bytes
-    std::vector<uint64_t> layer_bytes_;      ///< each layer's projection bytes (the server's weight map)
+    uint64_t weight_bytes_ = 0;
+    std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
-    int device_ = 0, fd_ = -1;
+    int device_ = 0, load_dev_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     std::weak_ptr<void> shared_;
     std::unique_ptr<DrafterWeights> drafter_;
     mutable ImageEncoder vis_;   // [vision]
 };
 
-/// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Gemma4Model& model, std::string& err);
 
-/// The device bytes a session takes for `context` positions: its caches (a window layer's ring of the window and a
-/// chunk's rows, a full layer's cells), its logits and graphs.
-uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv);
-/// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
+uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv, int l0 = 0, int l1 = -1, bool is_head = true);
 constexpr uint64_t kSessionGraphs = 48ull << 20;
-/// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, int sessions);
-/// With the KV pool: a session's per-position caches as it lays them side by side (core::PooledKv::add_cells), each one's
-/// bytes a position: the full layers' K and V in `full` (over the context), the window layers' in `ring` (over `ring_cap`
-/// positions, the window and a chunk). False when the window layers' windows differ.
-bool pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap);
-/// The device bytes the start's attach allocates for `sessions` slots beside the pool, one allocation each as they are made:
-/// the forward's scratch and the prompt path's buffers the first session makes, and every session's own buffers (the
-/// drafter's chain with `drafter`, the picks, the logprobs' rows). The attach-time KV check's input in --gpu-plan.
+bool pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap,
+                int l0 = 0, int l1 = -1);
 uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool drafter, int sessions);
-/// With the KV pool: a session's fixed region of it (its logits, the drafter's taps), mapped while it holds a conversation.
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter);
-/// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone, the one the start holds and
-/// --gpu-plan lays out: a conversation maps a session's fixed region, its full layers' cells and its rings as far as it
-/// reaches, in whole granules of `gran`; the expert tier, opened after it, keeps its least placement.
-core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, bool drafter, int64_t context, int sessions, uint64_t gran);
-/// The split-K workspace of the decode window's NVFP4 MLP products (floats of partial sums, tickets); 0 for FP8.
+core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, bool drafter, int64_t context, int sessions, uint64_t gran,
+                                  int l0 = 0, int l1 = -1, bool is_head = true);
 void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets);
 
 }  // namespace basalt::models::gemma4

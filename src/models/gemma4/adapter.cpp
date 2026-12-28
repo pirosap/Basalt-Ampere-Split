@@ -9,6 +9,7 @@
 #include "basalt/program/options.hpp"
 #include "models/gemma4/meta.hpp"
 #include "models/gemma4/model.hpp"
+#include "models/gemma4/split.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -68,8 +69,8 @@ public:
         p.sentencepiece = true;
         return p;
     }
-    // one card holds every weight; a second card has nothing to take yet
-    program::GpuModes gpu_modes() const override { return {0, 0, 0}; }
+    // layer split across up to kSplitCards cards (head + assistant drafter on the last card)
+    program::GpuModes gpu_modes() const override { return {0, kSplitCards, 0}; }
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
