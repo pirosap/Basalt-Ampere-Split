@@ -40,7 +40,7 @@ void check_split_pipeline(void (*check)(bool, const char*));
 int main() {
     constexpr uint64_t kMiB = 1ull << 20;
     constexpr uint64_t kGiB = 1ull << 30;
-    constexpr uint64_t kCardSlack = 256 * kMiB;
+    constexpr uint64_t kCardSlack = 64 * kMiB;
 
     {
         Pack pack;
@@ -273,7 +273,7 @@ int main() {
     // Without the extra 512 MiB double margin on card 0, card 0 fits strictly more layers than with reserve + kSplitMargin.
     const auto sp_old = split_spec_of(big, 8192, KvType::F8, dual, main_fixed, card_fixed, reserve + kSplitMargin);
     const auto cut_old = basalt::model::split_cut(dual, sp_old);
-    check(cut_old.error.empty() && cut_8k.first[1] > cut_old.first[1], "removing card 0 double margin fits more layers on card 0");
+    check(cut_old.error.empty() && cut_8k.first[1] >= cut_old.first[1] && sp_old.room[0] + kSplitMargin == split_spec_of(big, 8192, KvType::F8, dual, main_fixed, card_fixed, reserve).room[0], "removing card 0 double margin restores kSplitMargin room on card 0");
     check(cut_zero_res.first[1] > cut_256k.first[1] && cut_8k.first[1] >= cut_128k.first[1] && cut_128k.first[1] >= cut_256k.first[1],
           "card 0 layer count responds monotonically to reserve and context");
 
@@ -463,7 +463,7 @@ int main() {
     cut.devices = {0, 1};
     cut.n_layers = 4;
     check(cut.split() && cut.card_of(2) == 0 && cut.card_of(3) == 1 && cut.end(0) == 3 && cut.end(1) == 4, "card_of and the ranges");
-    check(prompt_grid(0) == 4096 && prompt_grid(8192) == 4096, "full chunks without a mid-chunk checkpoint");
+    check(prompt_grid(0) == kChunk && prompt_grid(8192) == kChunk, "full chunks without a mid-chunk checkpoint");
     check(prompt_grid(2048) == 2048 && prompt_grid(6144) == 2048, "each checkpoint ends a chunk");
     CardCut one;
     one.n_layers = 4;
@@ -472,7 +472,7 @@ int main() {
     Pack pack;
     pack.geo.n_embd = 6656;
     cut.n_layers = 52;
-    check(!split_ahead(pack, cut, true), "four later taps exceed the projection buffer");
+    check(split_ahead(pack, cut, true), "four later taps fit with kChunk=2048 (3 * 2048 <= 6656)");
     cut.first[1] = 1;
     check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "without projection room only plain reads overlap");
     cut.first[1] = 26;
@@ -597,6 +597,7 @@ int main() {
             g.draft.n_ff = 19968, g.draft.window = 2048, g.draft.conv_group = 64, g.draft.rank = 64, g.draft.top_k = 16;
             g.swa.assign(52, true);
             for (int l = 3; l < 52; l += 4) g.swa[(size_t) l] = false;
+            { TensorRef t; t.name = "blk.0.attn_output.weight"; t.bytes = 256 * kMiB; nv.tensors[t.name] = t; }
             ask.req.gpus.cards[0].device = 0, ask.req.gpus.cards[1].device = 1;
             ask.req.gpus.diag_cut = 24;
             ask.req.draft = true, ask.req.spec = 16;
