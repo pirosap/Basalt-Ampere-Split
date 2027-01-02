@@ -1,3 +1,92 @@
+# Basalt-Ampere-Split
+
+**Gemma 4 layer split + Muse Glimmer 1.5 cvec split for dual Ampere GPUs** — a community fork of [dunkman/Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere) (rebased onto `ampere-sm86` at commit `136dfc7c4`, `v0.12.0-ampere.4+`).
+
+> **Scope & Attribution Notice:** The multi-GPU `--gpu-mode split` framework itself already exists in upstream [Basalt](https://github.com/jesdga95/basalt) and [Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere) for other architectures. This fork does **not** invent multi-GPU split; its additions are limited to the items below, built on the `136dfc7c4` upstream snapshot (newer upstream commits are not automatically synced).
+
+## What This Fork Adds
+
+1. **Gemma 4 26B-A4B multi-GPU layer split (`--gpu-mode split`)**
+   - Upstream Gemma 4 reports `gpu_modes() {0, 0, 0}` with no multi-GPU modes.
+   - Implements `CardCut` layer splitting (e.g., `L0–15` on GPU 0 and `L16–29` + head/drafter on GPU 1 on dual 10 GB cards), per-card `ExpertTier`, per-card KV pools (adapted to upstream `v0.12.0-ampere.4` WDDM budget / `pool_room`), and BAR1 P2P peer transfers.
+   - Fits **262,144 context** (`--kv fp8`), dynamic vision (`--vision dynamic`), and **100% VRAM residency for all 3,840 NVFP4 experts** on dual 10 GB Ampere GPUs.
+2. **Muse Glimmer 1.5 30B split fit on dual 10 GB GPUs + runtime control vector (`cvec`)**
+   - Fixes split reserve/workspace accounting (`kSplitMargin=128 MiB`, `kCardSlack=64 MiB`), maps lookup tables (`token_embd.weight` + DFlash-2 selector tables, `919 MiB`) to pinned host RAM on tight splits, and keeps `kChunk = 2048` so **262,144 context + DFlash-2 + dynamic vision** fits on dual 10 GB GPUs (`--kv nvfp4`) while preserving `split_ahead` cross-GPU prompt pipelining.
+   - Adds runtime control vector projection (`--control-vector-scaled` / `--cvec-mode project`, layers `1..51`, per-request toggle) adapted from [arytek's PR #3856](https://github.com/jesdga95/basalt/pull/3856) onto `CvecFlags` (upstream `v0.12.0` `--adapter` rejects `GpuMode::Split`).
+3. **Muse Glimmer `GlimmerParser` tool-call rescue (`serve/models/museglimmer.py`)**
+   - Rescues valid `<atem:function_calls><atem:invoke name="KNOWN_TOOL">...` blocks emitted under `to=user` or `to=commentary` headers so they stream as structured `tool_calls` instead of leaking into plain text content (aligning the Python parser with the C++ grammar guard; quoted/unknown tool names remain plain text).
+
+## Tested Hardware & Benchmarks (`v0.12.0-ampere.4+` / `136dfc7c4`, 2027-01-02)
+
+Measured on **2× NVIDIA CMP 90HX (10 GB VRAM each, SM86 Ampere, PCIe Gen2 x16, BAR1 P2P enabled, 210 W power cap per GPU)**, Intel Core i9-7960X (16C32T, 192 GB RAM), Linux x86-64, CUDA 13.0.
+
+KV format (`--kv fp8` vs `--kv nvfp4`), control vector, and drafter type (Assistant vs DFlash-2) differ by model configuration; both models were measured with the same procedures in their respective operating configurations.
+
+### Primary Suite: `standard-v1` + `depth-26k` (3-run median, `max_tokens=512`, `cache hit 0/3`)
+
+Client-measured `Prefill / Decode` (tok/s) with actual tokenizer `usage` input token counts:
+
+| Model (Configuration) | `short` | `prompt-4k` | `prompt-16k` | `depth-26k` |
+|---|---:|---:|---:|---:|
+| **Gemma 4 26B-A4B spellbreak Uncensored** (`--kv fp8`, 262K, vision, 100% VRAM experts) | `243.7 / 125.5` *(57 tok)* | `3,557.1 / 103.2` *(3,861 tok)* | `3,320.3 / 91.8` *(15,508 tok)* | `3,018.2 / 104.4` *(24,680 tok, peak 105.3)* |
+| **Muse Glimmer 1.5 30B NVFP4 + cvec** (`--kv nvfp4`, DFlash-2, 262K, vision, cvec `1..51`) | `450.9 / 83.3` *(184 tok)* | `1,440.0 / 89.8` *(2,934 tok)* | `1,948.2 / 78.9` *(11,345 tok)* | `1,971.9 / 95.6` *(17,966 tok, peak 113.9)* |
+
+### Auxiliary Suite: `basalt-bench` 16K (`-p 16384 -t conv,struct,prose --seed 1 -r 3`, 3-run mean ± SD, `reused=0`)
+
+| Model | 16K Prefill (engine) | `conv` Decode | `struct` Decode | `prose` Decode | Notes |
+|---|---:|---:|---:|---:|---|
+| **Gemma 4 26B-A4B spellbreak Uncensored** (`--kv fp8`) | **3,373.7 ± 13.5 t/s** | **122.0 t/s** *(acc 70.7%)* | **173.1 t/s** *(acc 98.0%)* | **102.8 t/s** *(acc 59.8%)* | `100.0%` expert VRAM hit |
+| **Muse Glimmer 1.5 30B NVFP4 + cvec ON** (`--kv nvfp4`) | **1,959.9 ± 15.2 t/s** | **72.8 t/s** *(acc 20.8%)* | **265.1 t/s** *(acc 96.6%)* | **54.6 t/s** *(acc 13.8%)* | `kChunk=2048` + `split_ahead` active |
+
+## Building & Usage
+
+### Build (`sm_86`, Gemma 4 + Muse Glimmer)
+
+```bash
+cmake -S . -B build   -DCMAKE_BUILD_TYPE=Release   -DCMAKE_CUDA_ARCHITECTURES=86   -DBASALT_MODELS="gemma4;museglimmer"   -DBUILD_TESTING=ON
+cmake --build build -j
+```
+
+### Model Packs & Direction Vector
+
+Packs and control vectors are **not** bundled in this repository:
+
+- **Gemma 4 26B-A4B Basalt pack:** [jesdga/Gemma-4-Basalt](https://huggingface.co/jesdga/Gemma-4-Basalt) (the benchmarked uncensored pack was converted from [spellbreak/gemma-4-26B-A4B-it-uncensored](https://huggingface.co/spellbreak/gemma-4-26B-A4B-it-uncensored) + `google/gemma-4-26B-A4B-it-assistant` using `tools/convert/convert.py`)
+- **Muse Glimmer 1.5 30B Basalt pack:** [jesdga/Muse-Glimmer-1.5-Basalt](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt)
+- **Muse Glimmer 1.5 refusal direction vector:** [alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction)
+  - File: `Muse-Glimmer-1.5-30B-refusal-direction.gguf`
+  - SHA-256: `9665431790c4797100c66a4c48a0e548ee8cb06e43db078e3841bfbdd9d165fe`
+
+### Launch Examples
+
+**Gemma 4 26B-A4B (dual GPU split, FP8 KV, 262K, vision):**
+
+```bash
+bin/basalt serve Gemma-4-26B-A4B-it-NVFP4-F8.basalt   --gpu 0,1 --gpu-mode split --kv fp8   --max-context 262144 --vision dynamic   --host 127.0.0.1 --port 8080
+```
+
+**Muse Glimmer 1.5 30B (dual GPU split, NVFP4 KV, 262K, vision, cvec project layers 1–51):**
+
+```bash
+bin/basalt serve Muse-Glimmer-1.5-30B-NVFP4.basalt   --gpu 0,1 --gpu-mode split --kv nvfp4   --max-context 262144 --vision dynamic   --control-vector-scaled Muse-Glimmer-1.5-30B-refusal-direction.gguf:1.0   --cvec-mode project --control-vector-layer-range 1 51   --host 127.0.0.1 --port 8080
+```
+
+## Credits & Upstream Sources
+
+- **Upstream Ampere fork:** [dunkman/Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere) (MIT), forked from [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and [jesdga95/basalt](https://github.com/jesdga95/basalt) (MIT)
+- **Muse Glimmer control vector design & code origin:** [arytek — jesdga95/basalt#3856](https://github.com/jesdga95/basalt/pull/3856) (MIT)
+- **Refusal direction vector:** [alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction)
+- **Basalt model packs:** [jesdga](https://huggingface.co/jesdga) (`jesdga/Gemma-4-Basalt`, `jesdga/Muse-Glimmer-1.5-Basalt`)
+- **Base models:** Google (`Gemma 4 26B-A4B-it`), Meta (`Muse Glimmer 1.5 30B`)
+
+## Known Limitations
+
+- **Cut-boundary rounding:** ~1 ULP floating-point rounding differences can occur across the inter-GPU split boundary compared to single-GPU execution.
+- **No KLD / PPL evaluation:** Quantized/split/cvec output quality has not been evaluated for KLD or PPL against a BF16 reference.
+- **3+ GPUs & multi-slot untested:** Only dual-GPU (`--gpu 0,1`) single-slot (`--slots 1`) configurations were verified.
+
+---
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-ampere-lockup-dark.png"><img src="assets/basalt-ampere-lockup-light.png" alt="Basalt-Ampere (sm_86 / sm_80)" width="520"></picture></p>
 
 **Basalt-Ampere** is the community NVIDIA Ampere (`sm_86` — RTX 3090, RTX 3080, RTX 3060, RTX A4000–A6000, etc., and `sm_80` — A100 / A30) fork of [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`main`, synced through `v0.12.0-ada.3`), built on upstream [Basalt](https://github.com/jesdga95/basalt). Run local LLMs on Linux or Windows x64, chat in your browser, or connect any client through the OpenAI- and Anthropic-compatible APIs — with offloaded mixture-of-experts weights in system RAM or across multiple GPUs.
