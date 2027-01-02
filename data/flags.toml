@@ -320,6 +320,16 @@ lptune-strength.doc = {type = "number", default = "1", text = "Finite nonnegativ
 adapter.flag = {value = "FILE[,...]", type = "string", models = ["qwen4exp", "museglimmer", "mistral5", "deepseek41"], by_hand = false}
 adapter.help = "--serve: a LoRA adapter (a PEFT folder or safetensors file, or a GGUF) or a control\nvector beside the model, whose weights stay as they are. Options after the file:\nname=NAME (requests ask for it with adapter=NAME; without a name every request that\nnames none runs with it), scale=S, layers=A-B, mode=add|project (a vector's),\ndecode-only=1|0 (control vectors only: prompts stay neutral and share base caches,\nsteers decode only). Again for more: files of one name are summed, each name is an\nadapter of its own"
 adapter.doc = {where = "entry only", type = "a file, `{\"file\": FILE, \"scale\": S, \"layers\": [A, B], \"mode\": \"add\", \"decode-only\": true}` or a list", default = "off", text = "Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5, Mistral 5 Nano and DeepSeek 4.1. A LoRA adapter or a control vector beside the model; with `base` in place of `model`, a model name of its own ([adapters](adapters.md))."}
+control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp", "museglimmer"], by_hand = false}
+control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
+control-vector.flag = {value = "FILE", type = "string", models = ["qwen4exp", "museglimmer"], by_hand = false}
+control-vector.help_in = "control-vector-scaled"
+control-vector-layer-range.flag = {value = "A B", type = "custom", models = ["qwen4exp", "museglimmer"]}
+control-vector-layer-range.help = "the layers it follows (inclusive; default 1 .. the last)"
+cvec-mode.flag = {value = "add|project", type = "choice", choices = ["project", "add"], default = "add", error = "--cvec-mode: add or project, got '{value}'", models = ["qwen4exp", "museglimmer"]}
+cvec-mode.help = "h += s v (default) or h -= s (h.v) v with v unit"
+cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer", models = ["qwen4exp", "museglimmer"], by_hand = false}
+cvec-dir.help = "each layer's own direction (default) or layer L's everywhere (project)"
 ablate.flag = {value = "FILE", type = "string", models = ["qwen4exp", "museglimmer"], by_hand = true}
 ablate.help = "Muse Glimmer 1.5: project activations away from the directions of an\nOpenUncensored abliteration_edit.safetensors. Off by default"
 ablate.doc = {type = "file", default = "off", text = "Muse Glimmer 1.5: an OpenUncensored `abliteration_edit.safetensors` of `V.layers.<layer>.{attn,mlp}.{V,s}` FP32 directions and strengths, projected out of each sublayer output before its post-norm (`o <- o - s (o.v) v`). Flash-Next and Qwen4-35B-A3B refuse it: their direction bank is an `adapter` with `mode` `project`, where a row's length is its strength (1 removes the direction)."}
