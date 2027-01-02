@@ -777,11 +777,14 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (w.ablate_mlp) ablate_sublayer(mlp_, w.ablate_mlp, w.ablate_mlp_s, rows, E, st);
         const bool next_stq = (l + 1 < g.n_layers) && normed_input(l + 1);
         const bool moved = has(l, {At::Stream});
-        if (g.native || w8_ || mx8 || next_stq) {
+        const bool use_cvec = m.has_cvec();
+        if (g.native || w8_ || mx8 || next_stq || use_cvec) {
             FfnEnd fe;
             fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
             if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
+            if (use_cvec) m.cvec_into(fe, l);
             ffn_end(fe, rows, E, st);
+            if (use_cvec && !moved && l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
         } else {   // with the next layer's FP4 input in the same launch
             const float* next_w = l + 1 < g.n_layers && !moved ? m.layer(l + 1).attn_norm : nullptr;
             fp4d::add_norm_rms_quantize(x_, mlp_, w.post_ffw, g.post_eps, next_w, g.rms_eps, rows, E, a4_, gs_, st);

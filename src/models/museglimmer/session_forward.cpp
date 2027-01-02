@@ -444,6 +444,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         } else {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
+        m_.cvec_into(fe, l);
         ffn_end(fe, rows, E, st);
         if (touched(l, At::Stream)) {   // the residual itself moves, so what ffn_end made of it is made again
             const adapter::Step on{place_of(l, At::Stream), x.x, E};

@@ -316,6 +316,10 @@ public:
     uint64_t pool_spare(int card = 0) const {
         return card >= 0 && (size_t) card < pool_spares_.size() ? pool_spares_[(size_t) card] : card_spare_;
     }
+    /// Control vector (cvec.cpp): fills `fe.cv_*` for layer `l` on its card, and switches the device flag.
+    void cvec_into(FfnEnd& fe, int l) const;
+    void cvec_set(bool on) const;
+    bool has_cvec() const { return !cv_s_.empty(); }
     /// The global layers' bytes of one position (on card `card`; -1: every card).
     uint64_t position_bytes(int card = -1) const;
     /// Same, counted on host NUMA VMM when `--kv-resident host` backs the global layers (0 otherwise).
@@ -339,6 +343,7 @@ private:
     mutable zha::Cache hierarchy_;
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
+    bool load_cvec(const model::CvecFlags& c, std::string& err);
     void* device_buf(uint64_t bytes);
     void release_dev_from(size_t mark);
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
@@ -348,6 +353,12 @@ private:
     std::string split_part(size_t card) const override;
     model::Result split_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules, SplitFitMiss* miss = nullptr);
     model::Result split_pools();
+    // control vector (cvec.cpp): one table and one switch per card
+    std::vector<float*> cv_dir_;
+    std::vector<int*> cv_on_;
+    std::vector<float> cv_s_;
+    bool cv_project_ = false;
+    mutable bool cv_live_ = true;
     std::vector<uint64_t> split_free_;      ///< each card's free bytes before the load
     int split_rows_ = kRows;
     int64_t split_want_ = 0;

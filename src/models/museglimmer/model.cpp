@@ -570,6 +570,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             stq_dense_prepare_device();
         }
     }
+    if (!load_cvec(req.cvec, err)) return fail(err);
     if (!ablation.layers.empty())
         basalt::log::info("basalt museglimmer", "ablation%s%s: %d attn, %d mlp layers active (%.2f MiB)",
                           ablation.recipe.empty() ? "" : " ", ablation.recipe.c_str(),
