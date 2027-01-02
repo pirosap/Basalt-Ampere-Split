@@ -20,7 +20,7 @@ constexpr uint64_t kSessionOwn = 16 * kMiB;
 
 uint64_t layer_kv_bytes(const Geometry& g, int l, int64_t context, KvType kv) {
     const LayerShape s = g.shape(l);
-    const uint64_t cell = (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv) * (s.one ? 1 : 2);
+    const uint64_t cell = (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv) * (s.one ? 1 : 2);
     return cell * (s.window > 0 ? (uint64_t) s.window + kChunk : (uint64_t) context);
 }
 
@@ -163,7 +163,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t n_
     model::SplitKv sk;
     for (int l = 0; l < g.n_layers; ++l) {
         const LayerShape s = g.shape(l);
-        const uint64_t cell = (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv) * (s.one ? 1 : 2);
+        const uint64_t cell = (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv) * (s.one ? 1 : 2);
         const uint64_t at = layer_kv_bytes(g, l, want, kv);
         sk.layer.push_back(at);
         sk.layer_full.push_back(at);

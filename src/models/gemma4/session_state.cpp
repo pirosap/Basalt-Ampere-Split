@@ -87,19 +87,25 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 
 bool Session::cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const {
     if (&from == this || &from.m_ != &m_ || positions < 0 || positions > m_.context() ||
-        positions > from.cells_valid_ || caches_.size() != from.caches_.size() || !pooled_.usable() || !from.pooled_.usable() ||
-        (!from.pooled_.empty() && positions > from.pooled_.backed())) return false;
-    plan.add_stream(m_.device(), stream_);
-    plan.add_stream(m_.device(), from.stream_);
+        positions > from.cells_valid_ || caches_.size() != from.caches_.size() ||
+        cards_.size() != from.cards_.size()) return false;
+    for (size_t c = 0; c < cards_.size(); ++c) {
+        if (!cards_[c].pooled.usable() || !from.cards_[c].pooled.usable() ||
+            (!from.cards_[c].pooled.empty() && positions > from.cards_[c].pooled.backed())) return false;
+        plan.add_stream(cards_[c].dev, cards_[c].stream);
+        plan.add_stream(from.cards_[c].dev, from.cards_[c].stream);
+    }
     for (int l = 0; l < g_.n_layers; ++l) {
         const SegKv& a = caches_[(size_t) l];
         const SegKv& b = from.caches_[(size_t) l];
         if (a.cap != b.cap || a.cs != b.cs || a.vcs != b.vcs) return false;
         if (g_.swa[(size_t) l]) continue;   // window cells are restored from the checkpoint's rings
         if (positions > a.cap) return false;
-        plan.rows(a.k, b.k, cell_bytes(l), positions, a.cs, b.cs, m_.device(), stream_, from.stream_);
+        const int c = m_.cut().card_of(l);
+        const int dev = cards_[(size_t) c].dev;
+        plan.rows(a.k, b.k, cell_bytes(l), positions, a.cs, b.cs, dev, cards_[(size_t) c].stream, from.cards_[(size_t) c].stream);
         if (!g_.shape(l).one)
-            plan.rows(a.v, b.v, cell_bytes(l), positions, a.vcs, b.vcs, m_.device(), stream_, from.stream_);
+            plan.rows(a.v, b.v, cell_bytes(l), positions, a.vcs, b.vcs, dev, cards_[(size_t) c].stream, from.cards_[(size_t) c].stream);
     }
     std::string err;
     return plan.valid(err);

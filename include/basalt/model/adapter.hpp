@@ -248,6 +248,7 @@ struct PrefillRequest : PrefillCallbacks {
 class ModelSession {
 public:
     virtual ~ModelSession() = default;
+    virtual void set_control_vector(bool) {}
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
     /// Whether a read that goes on from `pos`, the end of what the session holds, to `stop` has every row it needs: a read

@@ -363,6 +363,7 @@ private:
     int split_rows_ = kRows;
     int64_t split_want_ = 0;
     uint64_t split_vision_ = 0;
+    mutable bool split_map_embd_ = false;
 
     Pack pack_;
     model::ModelDesc desc_;

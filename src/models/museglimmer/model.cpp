@@ -481,7 +481,21 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (std::max(req.sessions, 1) > 1 && split_cards.cards.size() == 2) split_cards.main_first = false;
         split_rows_ = split_verify_rows(pack_, req, want, kv_, split_cards);
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0, kv_host_vmm_ ? want : 0, true);
+        split_map_embd_ = false;
         if (!split_open(split_cards, err)) return {model::Status::Error, err};
+        if (split_map_embd_) {
+            mapped_.insert("token_embd.weight");
+            uint64_t mapped_b = pack_.find("token_embd.weight")->bytes;
+            if (req.draft && g.draft.layers > 0) {
+                for (const char* tn : {"dflash.selector.pred", "dflash.selector.succ"})
+                    if (const TensorRef* r = pack_.find(tn)) {
+                        mapped_.insert(tn);
+                        mapped_b += r->bytes;
+                    }
+            }
+            basalt::log::info("basalt museglimmer", "gpu-mode split: mapping lookup tables (%.0f MiB) in pinned host RAM",
+                              (double) mapped_b / (double) kMiB);
+        }
     }
     // `auto` on one card starts as `--kv-resident 0`, every cell in VRAM; the free memory measured beside the placed weights
     // decides below whether global layers spill.

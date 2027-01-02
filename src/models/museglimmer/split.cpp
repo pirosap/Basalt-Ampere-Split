@@ -55,19 +55,30 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
 namespace {
 
 constexpr int64_t kStageCells = 0;   // Split inference never expands the prompt's K and V buffers.
-constexpr uint64_t kCardSlack = 256 * kMiB;   // a card's cuBLAS handle and what its first launches load
+constexpr uint64_t kCardSlack = 64 * kMiB;   // a card's cuBLAS handle and what its first launches load
 
 // The main card's own part: the embedding, the head, the final norm and the drafter when it runs (the image encoder's
 // weights are not on the card: the tower is staged in RAM), the head's scratch and the side scratch beyond a later
 // card's, every session's own buffers and fixed region, and the image encoder's room beyond the prompt path's buffers it
 // borrows.
 uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision, bool draft, uint64_t gran,
-                          int rows, int64_t stage_cells, bool kv_host_vmm, int kv_stage_slots, bool pipe = false) {
+                          int rows, int64_t stage_cells, bool kv_host_vmm, int kv_stage_slots, bool pipe = false, bool map_embd = false) {
     const Geometry& g = pack.geo;
     uint64_t n = 0;
-    for (const char* t : {"token_embd.weight", "token_embd.scale", "output.weight", "output.scale"})
+    for (const char* t : {"token_embd.weight", "token_embd.scale", "output.weight", "output.scale"}) {
+        if (map_embd && std::string(t) == "token_embd.weight") continue;
         if (const TensorRef* r = pack.find(t)) n += core::cuda_malloc_bytes(r->bytes);
-    if (draft) n += drafter_card_bytes(pack);
+    }
+    if (draft) {
+        n += drafter_card_bytes(pack);
+        if (map_embd) {
+            for (const char* t : {"dflash.selector.pred", "dflash.selector.succ"})
+                if (const TensorRef* r = pack.find(t)) {
+                    const uint64_t b = core::cuda_malloc_bytes(r->bytes);
+                    n = n > b ? n - b : 0;
+                }
+        }
+    }
     n += core::cuda_malloc_bytes((uint64_t) g.n_embd * 4);   // the final norm's factors
     const size_t kv_stage = kv_host_vmm ? (size_t) stage_cells * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
     const uint64_t all = attach_bytes(pack, stage_cells, kv, sessions, draft, rows, kv_host_vmm, kv_stage_slots, !vision, true);
@@ -90,7 +101,7 @@ uint64_t card_fixed_bytes(const Geometry& g, int64_t context, KvType kv, int ses
 }
 
 model::SplitSpec split_space(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
-                             const model::GpuCards& cards, int rows) {
+                             const model::GpuCards& cards, int rows, bool* map_embd_out = nullptr) {
     const int n = std::max(req.sessions, 1);
     const bool draft = req.draft && pack.geo.draft.layers > 0;
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
@@ -98,14 +109,27 @@ model::SplitSpec split_space(const Pack& pack, const model::LoadRequest& req, in
     const int64_t cells = host ? want : kStageCells;
     const int slots = host ? 1 : 0;
     const bool pipe = cards.cards.size() == 2 && !cards.diag_same;
-    const uint64_t main = main_fixed_bytes(pack, kv, n, req.vision, draft, gran, rows, cells, host, slots, pipe);
+    const uint64_t res = split_main_reserve(req);
     const uint64_t card = card_fixed_bytes(pack.geo, want, kv, n, draft, pack.has_stq, pack.mx8, gran, rows, cells, host, slots);
-    return split_spec_of(pack, want, kv, cards, main, card, split_main_reserve(req), host);
+    const uint64_t main0 = main_fixed_bytes(pack, kv, n, req.vision, draft, gran, rows, cells, host, slots, pipe, false);
+    model::SplitSpec sp = split_spec_of(pack, want, kv, cards, main0, card, res, host);
+    bool map_embd = false;
+    if (!host && !pack.geo.native && !pack.mx8 && pack.find("token_embd.weight") && !cards.cards.empty()) {
+        const auto check_cut = model::split_cut(cards, sp);
+        if (!check_cut.error.empty()) {
+            const uint64_t main1 = main_fixed_bytes(pack, kv, n, req.vision, draft, gran, rows, cells, host, slots, pipe, true);
+            map_embd = true;
+            sp = split_spec_of(pack, want, kv, cards, main1, card, res, host);
+        }
+    }
+    if (map_embd_out) *map_embd_out = map_embd;
+    return sp;
 }
 
 }  // namespace
 
 uint64_t split_main_reserve(const model::LoadRequest& req) {
+    if (!req.vram_reserve_given) return kSplitMargin;
     return (uint64_t) program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0).mib * kMiB;
 }
 
@@ -125,7 +149,10 @@ int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t w
 }
 
 model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
-    return split_space(pack_, flags_, split_want_, kv_, c, split_rows_);
+    bool map_embd = false;
+    model::SplitSpec sp = split_space(pack_, flags_, split_want_, kv_, c, split_rows_, &map_embd);
+    if (map_embd) split_map_embd_ = true;
+    return sp;
 }
 
 bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string&) {
@@ -234,7 +261,8 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     const int stage_slots = kv_host_vmm ? 1 : 0;
     const bool pipe_on = cards.cards.size() == 2 && !cards.diag_same;
     const uint64_t pipe = pipe_on ? split_pipe_bytes(g, n, draft, pack.mx8) : 0;
-    const model::SplitSpec spec = split_space(pack, ask.req, want, kv, cards, rows);
+    bool map_embd = false;
+    const model::SplitSpec spec = split_space(pack, ask.req, want, kv, cards, rows, &map_embd);
     model::SplitKv sk;
     for (int l = 0; l < g.n_layers; ++l) {
         const bool ring = g.swa[(size_t) l];
@@ -257,6 +285,13 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
                                    : later_card_bytes(g, n, draft, pack.has_stq, pack.mx8, rows, stage_cells, kv_stage, stage_slots);
         m.workspace = std::min(ws, m.weights);
         m.weights -= m.workspace;
+    }
+    if (map_embd) {
+        if (const TensorRef* r = pack.find("token_embd.weight")) p.host.pinned += r->bytes;
+        if (draft) {
+            for (const char* t : {"dflash.selector.pred", "dflash.selector.succ"})
+                if (const TensorRef* r = pack.find(t)) p.host.pinned += r->bytes;
+        }
     }
     p.host.available = ask.host_available;
     if (kv_host_vmm) {

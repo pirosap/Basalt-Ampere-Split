@@ -44,17 +44,11 @@ inline SplitStage split_stage(const Pack& pack, const CardCut& cut, int l0, KvTy
     return l0 == 0 ? SplitStage::None : SplitStage::Whole;
 }
 
-/// What a split divides (model::SplitSpec) for `cards`: per layer its device-allocated pack bytes (every blk.N tensor,
-/// BF16 norms widened to fp32) plus its 16-byte-aligned cells at `context` (a global layer) or a window and a chunk (a
-/// window layer) for one conversation; per card what it holds whatever its layers: the main card `main_fixed`
-/// (embedding, head, the fixed region, the shared scratch and anything the caller adds, such as the image encoder's
-/// room), every card `card_fixed` (its scratch, prompt buffers and VMM granule slack); per card its free bytes past
-/// `reserve` on the main card and `kSplitMargin` on each later card.
 model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, const model::GpuCards& cards, uint64_t main_fixed,
                                uint64_t card_fixed, uint64_t reserve, bool kv_host_vmm = false);
 
-/// What every later card keeps free past its part.
-constexpr uint64_t kSplitMargin = 512ull << 20;
+/// What every later card keeps free past its part (tuned to 128 MiB for 2x10GB 262K fit).
+constexpr uint64_t kSplitMargin = 128ull << 20;
 
 /// The card where a post-load split floor check came up short.
 struct SplitFitMiss {

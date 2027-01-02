@@ -14,6 +14,7 @@
 namespace basalt::models::gemma4 {
 
 struct Geometry;
+class Gemma4Model;
 
 /// The placement is the tier's: each layer's device table holds the card address of every expert on the card and 0 for
 /// the others. A decode window's grouped kernel computes the pairs whose expert has an address (moe_plan leaves the others
@@ -33,6 +34,8 @@ public:
     /// In --gpu-mode split, each card owns a contiguous layer slice [layer0, layer0 + n_layers) on `device`.
     static std::unique_ptr<TierExperts> make(const Gemma4Model& m, core::ExpertTier& tier, int card, int layer0, int n_layers,
                                              int device, float* rows, int max_rows, std::string& err);
+    static std::unique_ptr<TierExperts> make(const Geometry& g, bool staged, core::ExpertTier& tier, float* rows, int max_rows,
+                                             std::string& err);
 
     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
     bool off_card() const;
@@ -60,6 +63,7 @@ public:
     bool failed(std::string& err) const;
 
 private:
+    static std::unique_ptr<TierExperts> make_impl(const Geometry& g, bool staged, core::ExpertTier& tier, int card, int layer0, int n_layers, int device, float* rows, int max_rows, std::string& err);
     struct Impl;
     TierExperts();
     std::unique_ptr<Impl> impl_;

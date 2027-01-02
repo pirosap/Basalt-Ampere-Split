@@ -98,10 +98,6 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             win_pos_ = at;
             win_rows_ = n;
         } else {
-            if (prompt_active) {
-                sh_->prompt.end();
-                prompt_active = false;
-            }
             if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "gemma4: " + err};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             win_pos_ = at;

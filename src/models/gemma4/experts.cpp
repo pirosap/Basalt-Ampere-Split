@@ -1,5 +1,6 @@
 // src/models/gemma4/experts.cpp - see experts.hpp.
 #include "models/gemma4/experts.hpp"
+#include "models/gemma4/model.hpp"
 
 #include "basalt/core/doorbell_nap.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -221,9 +222,8 @@ struct TierExperts::Impl {
 TierExperts::TierExperts() : impl_(std::make_unique<Impl>()) {}
 TierExperts::~TierExperts() = default;
 
-std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::ExpertTier& tier, int card, int layer0, int n_layers,
+std::unique_ptr<TierExperts> TierExperts::make_impl(const Geometry& g, bool staged, core::ExpertTier& tier, int card, int layer0, int n_layers,
                                                int device, float* rows, int max_rows, std::string& err) {
-    const Geometry& g = m.geo();
     const int max_pairs = max_rows * g.n_used;
     if (max_rows <= 0 || max_rows > kBatchRows || max_pairs > kMoePairs || n_layers > 0xff + 1 || n_layers <= 0) {
         err = "gemma4: the experts off the card do not fit this geometry";
@@ -279,7 +279,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::Exper
         return nullptr;
     }
     // every expert a home on the card (no RAM home and no prompt staging, so nothing ever moves): no hand-off, no lookups
-    p.off = m.stage_experts(card) > 0 || std::find(p.on_card.begin(), p.on_card.end(), (uint8_t) 0) != p.on_card.end();
+    p.off = staged || std::find(p.on_card.begin(), p.on_card.end(), (uint8_t) 0) != p.on_card.end();
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
         basalt::log::info("basalt gemma4", "experts: the card's from its tables, the others through the doorbell (%d pool workers)",
@@ -338,6 +338,18 @@ void TierExperts::end_window(int rows, cudaStream_t stream) {
                                                cudaMemcpyDeviceToHost, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
+}
+
+std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::ExpertTier& tier, int card, int layer0, int n_layers,
+                                               int device, float* rows, int max_rows, std::string& err) {
+    return make_impl(m.geo(), m.stage_experts(card) > 0, tier, card, layer0, n_layers, device, rows, max_rows, err);
+}
+
+std::unique_ptr<TierExperts> TierExperts::make(const Geometry& g, bool staged, core::ExpertTier& tier, float* rows, int max_rows,
+                                               std::string& err) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    return make_impl(g, staged, tier, 0, 0, g.n_layers, dev, rows, max_rows, err);
 }
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {

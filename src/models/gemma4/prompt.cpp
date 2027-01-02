@@ -207,13 +207,6 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
             err = "no device memory for the prompt's staging of the experts off the card (" + std::to_string(bytes >> 20) + " MiB)";
             return false;
         }
-        const size_t max_bytes = 2 * (size_t) m.stage_experts() * m.stage_slot() + 4096;
-        if (attempt == 0 && tier->partial_lend() && tier->lend(max_bytes)) {
-            lent_ = true;
-        } else {
-            tier->lend_all();
-            lent_ = true;
-        }
     }
     began_ = true;
     std::vector<unsigned long long> tab((size_t) g.n_layers * NE, 0);

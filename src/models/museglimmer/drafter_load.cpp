@@ -8,6 +8,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
+#include <cuda_runtime.h>
 #include <cstring>
 
 namespace basalt::models::museglimmer {
@@ -43,8 +44,17 @@ const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(cols) + "]" : " is missing");
         return nullptr;
     }
-    void* p = device_buf(t->bytes);
-    if (!p) {
+    void *p = nullptr, *host = nullptr;
+    if (mapped_.count(t->name)) {
+        if (cudaHostAlloc(&host, t->bytes, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&p, host, 0) != cudaSuccess) {
+            if (host) cudaFreeHost(host);
+            cudaGetLastError();
+            err = "cannot map host memory for " + name;
+            return nullptr;
+        }
+        host_bufs_.push_back(host);
+    } else if (!(p = device_buf(t->bytes))) {
         err = "out of device memory loading " + name;
         return nullptr;
     }
@@ -52,10 +62,11 @@ const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_
     it.file = file;
     it.off = t->offset;
     it.bytes = t->bytes;
-    it.dev = p;
+    if (host) it.host = static_cast<uint8_t*>(host);
+    else it.dev = p;
     it.device = device_;
     reads.add(it);
-    weight_bytes_ += t->bytes;
+    if (!host) weight_bytes_ += t->bytes;
     return static_cast<const uint16_t*>(p);
 }
 

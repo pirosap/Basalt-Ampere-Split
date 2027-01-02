@@ -712,7 +712,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                       "%lld x %d sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
-                      (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
+                      (long long) ctx_, (int) n_sess, kv_name(kv_));
     return {};
 }
 
