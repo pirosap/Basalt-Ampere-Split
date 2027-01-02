@@ -393,6 +393,39 @@ class GlimmerParser:
     def _text(self, out: list) -> bool:
         i, n = self._end()
         kind = self.state
+        # Rescue `<atem:function_calls><atem:invoke name="KNOWN_TOOL">` when the model emits
+        # a tool call under `to=user` / `to=commentary` or without a `to=TOOL` header.
+        if kind == "content" and self.tools and self._can_emit_call():
+            window = self.buf[:i] if i >= 0 else self.buf
+            c = window.find(CALLS)
+            if c >= 0:
+                if c > 0:
+                    chunk = self.buf[:c]
+                    out.append(Event(kind, chunk.replace(M_MESSAGE, MESSAGE)))
+                    self._prev_word = _is_word(chunk[-1])
+                    self.buf = self.buf[c:]
+                    return True
+                after = window[len(CALLS):]
+                rest = after.lstrip()
+                m = _INVOKE_HEAD.match(rest)
+                if m:
+                    tool_name = _unattr(m.group(1))
+                    if tool_name in self.tools and (self.forced_tool is None or tool_name == self.forced_tool):
+                        self.state = "call"
+                        self.recipient = tool_name
+                        self._explicit_to = False
+                        self._reset_call()
+                        return True
+                    out.append(Event(kind, CALLS))
+                    self._prev_word = False
+                    self.buf = self.buf[len(CALLS):]
+                    return True
+                if i < 0 and len(after) <= 256 and (not rest or _partial_tag(rest, _INVOKE_START)):
+                    return False
+                out.append(Event(kind, CALLS))
+                self._prev_word = False
+                self.buf = self.buf[len(CALLS):]
+                return True
         if i >= 0:
             if i:
                 out.append(Event(kind, self.buf[:i].replace(M_MESSAGE, MESSAGE)))
@@ -400,6 +433,8 @@ class GlimmerParser:
             self.header_prefix = START + ROLE
             return True
         keep = _bare_tail(self.buf, self._prev_word)
+        if kind == "content" and self.tools and self._can_emit_call():
+            keep = max(keep, frontend.hold_back(self.buf, (CALLS,)))
         if len(self.buf) > keep:
             chunk = self.buf[:len(self.buf) - keep]
             out.append(Event(kind, chunk.replace(M_MESSAGE, MESSAGE)))
